@@ -85,7 +85,8 @@ class VoiceChangerPanel(QWidget):
         top.addWidget(self.test_btn)
         root.addLayout(top)
 
-        self.hear_cb = QCheckBox("Hear Myself (Live Mic Monitor)")
+        self.hear_cb = QCheckBox("Hear Myself (Live Mic Monitor — use headphones)")
+        self.hear_cb.setToolTip("Use headphones when monitoring your mic to prevent speaker echo")
         self.hear_cb.setChecked(config.hear_myself)
         self.hear_cb.toggled.connect(self._on_hear_toggled)
         root.addWidget(self.hear_cb)
@@ -566,10 +567,12 @@ class VideoCompressorDialog(QDialog):
         video_path: str = "",
         title: str = "Recording Finished — Compress for Discord or Keep Normal",
         parent: Optional[QWidget] = None,
+        project=None,
     ):
         super().__init__(parent)
         self.setWindowTitle(title)
-        self.setMinimumWidth(540)
+        self.setMinimumWidth(560)
+        self._project = project
         self._worker: Optional[_CompressWorker] = None
         self._last_result: Optional[CompressionResult] = None
 
@@ -619,9 +622,19 @@ class VideoCompressorDialog(QDialog):
         b_lay.addLayout(custom_row)
         root.addWidget(box)
 
-        self.replace_cb = QCheckBox("Replace original file after compression succeeds")
+        opt_row = QHBoxLayout()
+        self.replace_cb = QCheckBox("Replace original file after compression")
         self.replace_cb.setChecked(False)
-        root.addWidget(self.replace_cb)
+        opt_row.addWidget(self.replace_cb)
+        if self._project is not None:
+            self.auto_cb = QCheckBox("Ask me after every recording")
+            self.auto_cb.setChecked(bool(self._project.recording.prompt_compress_on_finish))
+            self.auto_cb.toggled.connect(
+                lambda v: setattr(self._project.recording, "prompt_compress_on_finish", v)
+            )
+            opt_row.addStretch(1)
+            opt_row.addWidget(self.auto_cb)
+        root.addLayout(opt_row)
 
         self.progress = QProgressBar()
         self.progress.setRange(0, 100)
@@ -642,18 +655,28 @@ class VideoCompressorDialog(QDialog):
         self.btn_folder = QPushButton("Open Folder")
         self.btn_folder.clicked.connect(self._open_folder)
 
+        self.btn_copy_path = QPushButton("Copy Path")
+        self.btn_copy_path.clicked.connect(self._copy_path)
+
         self.btn_compress = QPushButton("🗜 Compress Video Now")
         self.btn_compress.setObjectName("transitionBtn")
         self.btn_compress.clicked.connect(self._start_compress)
 
         btn_row.addWidget(self.btn_keep)
         btn_row.addWidget(self.btn_folder)
+        btn_row.addWidget(self.btn_copy_path)
         btn_row.addStretch(1)
         btn_row.addWidget(self.btn_compress)
         root.addLayout(btn_row)
 
         self.path_edit.textChanged.connect(self._refresh_info)
         self._refresh_info()
+
+    def _copy_path(self) -> None:
+        p = self._last_result.output_path if self._last_result else self.path_edit.text().strip()
+        if p:
+            QApplication.clipboard().setText(p)
+            self.status_lbl.setText(f"Copied path to clipboard: {p}")
 
     def _browse(self) -> None:
         fn, _ = QFileDialog.getOpenFileName(

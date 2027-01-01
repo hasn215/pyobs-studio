@@ -352,6 +352,16 @@ class SourcePropertiesDialog(QDialog):
             acc_btn = ColorPickerButton(str(s.get("accent_color", "#5b8cff")), lambda c: self._set_setting("accent_color", c))
             form.addRow("Accent Border:", acc_btn)
 
+            ctrl_row = QHBoxLayout()
+            run_cb = QCheckBox("Timer Running")
+            run_cb.setChecked(bool(s.get("running", True)))
+            run_cb.toggled.connect(lambda v: self._set_setting("running", v))
+            rst_btn = QPushButton("↺ Reset Timer")
+            rst_btn.clicked.connect(lambda: self._set_setting("reset_token", int(s.get("reset_token", 0)) + 1))
+            ctrl_row.addWidget(run_cb)
+            ctrl_row.addWidget(rst_btn)
+            form.addRow("Controls:", ctrl_row)
+
         elif st == SourceType.TICKER.value:
             txt = QLineEdit(str(s.get("text", "WELCOME TO THE STREAM")))
             txt.textChanged.connect(lambda t: self._set_setting("text", t))

@@ -1,4 +1,4 @@
-"""Real-time low-latency Voice Changer DSP engine with 12 built-in voices."""
+"""Real-time low-latency Voice Changer DSP engine with stateful biquad IIR filters and 12 built-in voices."""
 
 from __future__ import annotations
 
@@ -29,8 +29,87 @@ VOICE_PRESETS: List[Tuple[str, str, str, str, float]] = [
 VOICE_PRESET_MAP: Dict[str, Tuple[str, str, str, str, float]] = {p[0]: p for p in VOICE_PRESETS}
 
 
+class BiquadFilter:
+    """Click-free stateful Direct Form II Transposed biquad IIR filter (RBJ cookbook)."""
+
+    def __init__(self, sample_rate: int = 48000):
+        self.sr = float(sample_rate)
+        self.b0 = 1.0
+        self.b1 = 0.0
+        self.b2 = 0.0
+        self.a1 = 0.0
+        self.a2 = 0.0
+        self._z1 = 0.0
+        self._z2 = 0.0
+        self._sig: Tuple[object, ...] = ()
+
+    def _set_coeffs(self, b0: float, b1: float, b2: float, a0: float, a1: float, a2: float) -> None:
+        self.b0 = b0 / a0
+        self.b1 = b1 / a0
+        self.b2 = b2 / a0
+        self.a1 = a1 / a0
+        self.a2 = a2 / a0
+
+    def configure(self, kind: str, freq_hz: float, q: float = 0.707, gain_db: float = 0.0) -> None:
+        freq_hz = max(20.0, min(self.sr * 0.45, float(freq_hz)))
+        q = max(0.2, min(10.0, float(q)))
+        sig = (kind, round(freq_hz, 1), round(q, 3), round(gain_db, 2))
+        if sig == self._sig:
+            return
+        self._sig = sig
+
+        w0 = 2.0 * math.pi * freq_hz / self.sr
+        cos_w0 = math.cos(w0)
+        sin_w0 = math.sin(w0)
+        alpha = sin_w0 / (2.0 * q)
+        A = 10.0 ** (gain_db / 40.0)
+
+        if kind == "highpass":
+            self._set_coeffs((1 + cos_w0) / 2, -(1 + cos_w0), (1 + cos_w0) / 2, 1 + alpha, -2 * cos_w0, 1 - alpha)
+        elif kind == "lowpass":
+            self._set_coeffs((1 - cos_w0) / 2, 1 - cos_w0, (1 - cos_w0) / 2, 1 + alpha, -2 * cos_w0, 1 - alpha)
+        elif kind == "bandpass":
+            self._set_coeffs(alpha, 0.0, -alpha, 1 + alpha, -2 * cos_w0, 1 - alpha)
+        elif kind == "peaking":
+            self._set_coeffs(1 + alpha * A, -2 * cos_w0, 1 - alpha * A, 1 + alpha / A, -2 * cos_w0, 1 - alpha / A)
+        elif kind == "lowshelf":
+            sq = 2.0 * math.sqrt(A) * alpha
+            self._set_coeffs(
+                A * ((A + 1) - (A - 1) * cos_w0 + sq),
+                2 * A * ((A - 1) - (A + 1) * cos_w0),
+                A * ((A + 1) - (A - 1) * cos_w0 - sq),
+                (A + 1) + (A - 1) * cos_w0 + sq,
+                -2 * ((A - 1) + (A + 1) * cos_w0),
+                (A + 1) + (A - 1) * cos_w0 - sq,
+            )
+        elif kind == "highshelf":
+            sq = 2.0 * math.sqrt(A) * alpha
+            self._set_coeffs(
+                A * ((A + 1) + (A - 1) * cos_w0 + sq),
+                -2 * A * ((A - 1) + (A + 1) * cos_w0),
+                A * ((A + 1) + (A - 1) * cos_w0 - sq),
+                (A + 1) - (A - 1) * cos_w0 + sq,
+                2 * ((A - 1) - (A + 1) * cos_w0),
+                (A + 1) - (A - 1) * cos_w0 - sq,
+            )
+
+    def process(self, x: np.ndarray) -> np.ndarray:
+        b0, b1, b2, a1, a2 = self.b0, self.b1, self.b2, self.a1, self.a2
+        z1, z2 = self._z1, self._z2
+        y = np.empty_like(x, dtype=np.float32)
+        for i in range(len(x)):
+            xi = float(x[i])
+            yi = b0 * xi + z1
+            z1 = b1 * xi - a1 * yi + z2
+            z2 = b2 * xi - a2 * yi
+            y[i] = yi
+        self._z1 = z1 if math.isfinite(z1) else 0.0
+        self._z2 = z2 if math.isfinite(z2) else 0.0
+        return y
+
+
 class _PitchShifter:
-    """Real-time dual-tap Hanning-windowed delay-line pitch shifter (zero-click, pure NumPy)."""
+    """Real-time dual-tap Hann-windowed delay-line pitch shifter (zero-click, pure NumPy)."""
 
     def __init__(self, sample_rate: int = 48000, window_ms: float = 42.0):
         self.sr = sample_rate
@@ -45,14 +124,11 @@ class _PitchShifter:
             return x
         n = len(x)
         ratio = 2.0 ** (semitones / 12.0)
-        # Rate at which delay changes per sample
         delay_delta = 1.0 - ratio
 
-        # Write input into circular buffer
         w_idx = (self._write_pos + np.arange(n, dtype=np.int64)) % self.buf_len
         self._buf[w_idx] = x
 
-        # Dual overlapping phases 0.5 apart with smooth Hann crossfade
         steps = np.arange(n, dtype=np.float32)
         p1 = (self._phase + steps * (delay_delta / self.win)) % 1.0
         p2 = (p1 + 0.5) % 1.0
@@ -80,43 +156,24 @@ class _PitchShifter:
 
 
 class VoiceChangerProcessor:
-    """Applies selectable real-time voice effects to stereo float32 PCM blocks."""
+    """Applies click-free real-time voice effects to stereo float32 PCM blocks."""
 
     def __init__(self, sample_rate: int = 48000):
         self.sr = sample_rate
         self._shifter_main = _PitchShifter(sample_rate, window_ms=42.0)
         self._shifter_sub = _PitchShifter(sample_rate, window_ms=52.0)
         self._ring_phase: float = 0.0
-        self._lfo_phase: float = 0.0
+
+        # Stateful biquads (zero block-edge clicking!)
+        self._flt_hp = BiquadFilter(sample_rate)
+        self._flt_lp = BiquadFilter(sample_rate)
+        self._flt_low = BiquadFilter(sample_rate)
+        self._flt_high = BiquadFilter(sample_rate)
 
         # Reverb / echo delay buffer (1.0 second)
         self._delay_len = sample_rate
         self._delay_buf = np.zeros(self._delay_len, dtype=np.float32)
         self._delay_pos = 0
-
-        # One-pole filter states
-        self._hp_prev_x = 0.0
-        self._hp_prev_y = 0.0
-        self._lp_prev_y = 0.0
-
-    def _one_pole_hp(self, x: np.ndarray, cutoff_hz: float) -> np.ndarray:
-        rc = 1.0 / (2.0 * math.pi * max(20.0, cutoff_hz))
-        dt = 1.0 / self.sr
-        a = rc / (rc + dt)
-        # Fast vectorized approximation via FFT for block >= 256 (zero zipper noise with overlap blend)
-        if len(x) >= 128:
-            spec = np.fft.rfft(x)
-            freqs = np.fft.rfftfreq(len(x), d=1.0 / self.sr)
-            gain = freqs / np.sqrt(freqs * freqs + cutoff_hz * cutoff_hz)
-            return np.fft.irfft(spec * gain, n=len(x)).astype(np.float32)
-        return x
-
-    def _band_eq_fft(self, x: np.ndarray, low_hz: float, high_hz: float, boost: float = 1.0) -> np.ndarray:
-        spec = np.fft.rfft(x)
-        freqs = np.fft.rfftfreq(len(x), d=1.0 / self.sr)
-        hp = (freqs ** 2) / (freqs ** 2 + max(10.0, low_hz) ** 2)
-        lp = (max(100.0, high_hz) ** 2) / (freqs ** 2 + max(100.0, high_hz) ** 2)
-        return np.fft.irfft(spec * hp * lp * boost, n=len(x)).astype(np.float32)
 
     def _multi_tap_reverb(self, x: np.ndarray, taps_ms: List[Tuple[float, float]], feedback: float = 0.35) -> np.ndarray:
         n = len(x)
@@ -156,28 +213,22 @@ class VoiceChangerProcessor:
         if preset == "studio_host":
             if abs(total_pitch) >= 0.1:
                 out = self._shifter_main.process_mono(out, total_pitch)
-            spec = np.fft.rfft(out)
-            freqs = np.fft.rfftfreq(n, d=1.0 / self.sr)
-            hp = (freqs ** 2) / (freqs ** 2 + 80.0 ** 2)
-            warmth = 1.0 + 0.45 * np.exp(-0.5 * ((freqs - 150.0) / 80.0) ** 2)
-            presence = 1.0 + 0.35 * np.exp(-0.5 * ((freqs - 4200.0) / 1400.0) ** 2)
-            out = np.fft.irfft(spec * hp * warmth * presence, n=n).astype(np.float32)
+            self._flt_hp.configure("highpass", 80.0, 0.707)
+            self._flt_low.configure("lowshelf", 180.0, 0.7, 4.0)
+            self._flt_high.configure("peaking", 4200.0, 1.1, 3.2)
+            out = self._flt_high.process(self._flt_low.process(self._flt_hp.process(out)))
             out = np.tanh(out * 1.45) * 0.85
 
         elif preset == "deep_titan":
             out = self._shifter_main.process_mono(out, total_pitch)
-            spec = np.fft.rfft(out)
-            freqs = np.fft.rfftfreq(n, d=1.0 / self.sr)
-            bass = 1.0 + 0.65 * np.exp(-0.5 * ((freqs - 120.0) / 70.0) ** 2)
-            out = np.fft.irfft(spec * bass, n=n).astype(np.float32)
+            self._flt_low.configure("lowshelf", 160.0, 0.7, 5.5)
+            out = self._flt_low.process(out)
             out = np.tanh(out * 1.35) * 0.9
 
         elif preset == "chipmunk":
             out = self._shifter_main.process_mono(out, total_pitch)
-            spec = np.fft.rfft(out)
-            freqs = np.fft.rfftfreq(n, d=1.0 / self.sr)
-            bright = 1.0 + 0.35 * np.clip((freqs - 1500.0) / 3500.0, 0.0, 1.0)
-            out = np.fft.irfft(spec * bright, n=n).astype(np.float32)
+            self._flt_high.configure("highshelf", 2200.0, 0.7, 3.5)
+            out = self._flt_high.process(out)
 
         elif preset == "robot":
             if abs(total_pitch) >= 0.1:
@@ -195,16 +246,19 @@ class VoiceChangerProcessor:
             out = grit * 0.85 + rev * 0.55
 
         elif preset == "radio":
-            bp = self._band_eq_fft(out, 420.0, 2600.0, boost=2.1)
-            crisp = np.tanh(bp * 2.4) * 0.75
-            # Tiny speech-gated radio hiss
+            self._flt_hp.configure("highpass", 420.0, 0.8)
+            self._flt_lp.configure("lowpass", 2600.0, 0.8)
+            bp = self._flt_lp.process(self._flt_hp.process(out)) * 1.9
+            crisp = np.tanh(bp * 2.2) * 0.78
             rms = float(np.sqrt(np.mean(mono * mono)))
             hiss = np.random.uniform(-0.012, 0.012, size=n).astype(np.float32) if rms > 0.015 else 0.0
             out = crisp + hiss
 
         elif preset == "megaphone":
-            bp = self._band_eq_fft(out, 550.0, 3200.0, boost=2.4)
-            dist = np.tanh(bp * 3.0) * 0.72
+            self._flt_hp.configure("highpass", 550.0, 0.9)
+            self._flt_lp.configure("lowpass", 3100.0, 0.9)
+            bp = self._flt_lp.process(self._flt_hp.process(out)) * 2.2
+            dist = np.tanh(bp * 2.8) * 0.72
             slap = self._multi_tap_reverb(dist, [(68.0, 0.36), (140.0, 0.18)], feedback=0.22)
             out = dist + slap * 0.5
 
@@ -229,22 +283,22 @@ class VoiceChangerProcessor:
         elif preset == "retro_8bit":
             if abs(total_pitch) >= 0.1:
                 out = self._shifter_main.process_mono(out, total_pitch)
-            # Sample-rate hold (decimate by 6x) + 4-bit quantization
             step = 6
             decimated = np.repeat(out[::step], step)[:n]
             levels = 14.0
             out = np.round(decimated * levels) / levels
 
         elif preset == "telephone":
-            bp = self._band_eq_fft(out, 320.0, 3000.0, boost=1.75)
-            out = np.tanh(bp * 1.5) * 0.8
+            self._flt_hp.configure("highpass", 340.0, 0.75)
+            self._flt_lp.configure("lowpass", 3000.0, 0.75)
+            bp = self._flt_lp.process(self._flt_hp.process(out)) * 1.65
+            out = np.tanh(bp * 1.45) * 0.82
 
         mix = max(0.0, min(1.0, float(config.mix)))
         blended = mono * (1.0 - mix) + out * mix
         blended = np.clip(blended, -1.0, 1.0).astype(np.float32)
 
         if channels == 2:
-            # Slight stereo width for alien/cave
             if preset in ("cave", "alien", "demon"):
                 right = np.roll(blended, 18)
                 return np.stack([blended, right], axis=1)
@@ -256,10 +310,8 @@ def synthesize_voice_preview_clip(preset: str, sample_rate: int = 48000, duratio
     """Generate a synthetic vowel-formant phrase and run it through the voice preset for auditioning."""
     n = int(sample_rate * duration_sec)
     t = np.linspace(0.0, duration_sec, n, dtype=np.float32)
-    # Melodic speech-like pitch contour (135 Hz -> 165 Hz -> 125 Hz)
     f0 = 140.0 + 22.0 * np.sin(2.0 * np.pi * 1.3 * t) - 18.0 * (t / duration_sec)
     phase = 2.0 * np.pi * np.cumsum(f0) / sample_rate
-    # Rich harmonic source (saw-like glottal pulse)
     glottal = (
         0.55 * np.sin(phase)
         + 0.30 * np.sin(2 * phase)
@@ -267,7 +319,6 @@ def synthesize_voice_preview_clip(preset: str, sample_rate: int = 48000, duratio
         + 0.12 * np.sin(4 * phase)
         + 0.08 * np.sin(5 * phase)
     )
-    # 3 syllable amplitude envelope ("Hel - lo  Stu - di - o")
     env = np.zeros(n, dtype=np.float32)
     for start, dur in ((0.06, 0.24), (0.34, 0.26), (0.68, 0.22), (0.94, 0.38)):
         i0 = int(start * sample_rate)
@@ -279,7 +330,6 @@ def synthesize_voice_preview_clip(preset: str, sample_rate: int = 48000, duratio
 
     proc = VoiceChangerProcessor(sample_rate)
     cfg = VoiceChangerConfig(enabled=(preset != "normal"), preset=preset, mix=1.0)
-    # Process in realistic 1024-sample streaming blocks
     out = np.zeros_like(dry_stereo)
     blk = 1024
     for pos in range(0, n, blk):

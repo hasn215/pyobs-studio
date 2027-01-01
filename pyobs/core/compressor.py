@@ -9,7 +9,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, Dict, List, Optional, Tuple
 
-from pyobs.core.output import find_ffmpeg
+from pyobs.core.output import _no_window_kwargs, find_ffmpeg
 
 
 @dataclass
@@ -120,6 +120,7 @@ def probe_video_info(video_path: str) -> VideoInfo:
                 capture_output=True,
                 text=True,
                 timeout=12,
+                **_no_window_kwargs(),
             )
             txt = proc.stderr or ""
             m_dur = re.search(r"Duration:\s*(\d+):(\d+):(\d+(?:\.\d+)?)", txt)
@@ -241,6 +242,7 @@ def compress_video(
         stderr=subprocess.PIPE,
         text=True,
         bufsize=1,
+        **_no_window_kwargs(),
     )
 
     assert proc.stdout is not None

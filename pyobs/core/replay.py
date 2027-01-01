@@ -137,6 +137,7 @@ class ReplayBuffer:
             audio_bitrate_kbps=rec.audio_bitrate_kbps,
             container="mp4",
             crf=rec.crf,
+            realtime_pace=False,
         )
         pipe.start()
 

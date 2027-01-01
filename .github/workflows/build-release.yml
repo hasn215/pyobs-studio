@@ -41,13 +41,13 @@ jobs:
         include:
           - os: windows-latest
             label: Windows
-            artifact_name: PyOBS-Studio-Windows
+            artifact_name: Studio-One-Windows
           - os: macos-latest
             label: macOS
-            artifact_name: PyOBS-Studio-macOS
+            artifact_name: Studio-One-macOS
           - os: ubuntu-latest
             label: Linux
-            artifact_name: PyOBS-Studio-Linux
+            artifact_name: Studio-One-Linux
 
     steps:
       - uses: actions/checkout@v4
@@ -91,7 +91,7 @@ jobs:
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || 'v2.0.0' }}
-          name: Studio One ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || 'v2.0.0' }}
+          tag_name: ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || 'v2.0.1' }}
+          name: Studio One ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || 'v2.0.1' }}
           generate_release_notes: true
           files: all-releases/*

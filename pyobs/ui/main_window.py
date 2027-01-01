@@ -664,6 +664,13 @@ class MainWindow(QMainWindow):
         self.btn_replay.setToolTip("Click once to arm Replay Buffer; click again to save the last N seconds!")
         self.btn_replay.clicked.connect(self.handle_replay_button)
 
+        self.btn_stop_replay = QPushButton("✕")
+        self.btn_stop_replay.setObjectName("toolBtn")
+        self.btn_stop_replay.setFixedSize(30, 36)
+        self.btn_stop_replay.setVisible(False)
+        self.btn_stop_replay.setToolTip("Disarm / Stop Replay Buffer")
+        self.btn_stop_replay.clicked.connect(self._stop_replay_buffer)
+
         self.btn_snapshot = QPushButton("📸  SNAP")
         self.btn_snapshot.setToolTip("Save instant PNG screenshot of live output")
         self.btn_snapshot.clicked.connect(self.take_snapshot)
@@ -673,7 +680,10 @@ class MainWindow(QMainWindow):
         self.btn_compress.setToolTip("Compress any recorded video for Discord (10/25/50/100MB) or custom size")
         self.btn_compress.clicked.connect(lambda: self.open_compressor_dialog(self.outputs.last_recording_path))
 
-        for w in (self.btn_stream, self.btn_record, self.btn_pause_rec, self.btn_replay, self.btn_snapshot, self.btn_compress):
+        for w in (
+            self.btn_stream, self.btn_record, self.btn_pause_rec,
+            self.btn_replay, self.btn_stop_replay, self.btn_snapshot, self.btn_compress,
+        ):
             lay.addWidget(w)
 
         lay.addStretch(1)
@@ -1203,8 +1213,46 @@ class MainWindow(QMainWindow):
     # Recording, Multi-RTMP Streaming, Replay Buffer, Snapshot & Compressor
     # ------------------------------------------------------------------
     def open_compressor_dialog(self, video_path: str = "", title: str = "Video Compressor — Discord or Normal") -> None:
-        dlg = VideoCompressorDialog(video_path=video_path, title=title, parent=self)
+        dlg = VideoCompressorDialog(video_path=video_path, title=title, parent=self, project=self.project)
         dlg.exec()
+
+    def _stop_replay_buffer(self) -> None:
+        self.replay_buffer.stop()
+        self._update_output_buttons()
+        self.lbl_status_msg.setText("Replay Buffer stopped")
+
+    def keyPressEvent(self, event) -> None:
+        # Don't steal keys when typing in text inputs
+        fw = QApplication.focusWidget()
+        if isinstance(fw, (QSpinBox,)):
+            super().keyPressEvent(event)
+            return
+        if fw is not None and fw.metaObject().className() in ("QLineEdit", "QPlainTextEdit", "QKeySequenceEdit"):
+            super().keyPressEvent(event)
+            return
+
+        key = event.key()
+        if key in (Qt.Key.Key_Delete, Qt.Key.Key_Backspace) and self._selected_source_id:
+            self._handle_source_action("remove", self._selected_source_id)
+            return
+
+        nudge = {
+            Qt.Key.Key_Left: (-1, 0),
+            Qt.Key.Key_Right: (1, 0),
+            Qt.Key.Key_Up: (0, -1),
+            Qt.Key.Key_Down: (0, 1),
+        }.get(key)
+        if nudge and self._selected_source_id:
+            scene = self._editable_scene()
+            src = next((s for s in scene.sources if s.id == self._selected_source_id), None) if scene else None
+            if src is not None and not src.locked:
+                step = 10.0 if (event.modifiers() & Qt.KeyboardModifier.ShiftModifier) else 1.0
+                src.x = round(src.x + nudge[0] * step, 1)
+                src.y = round(src.y + nudge[1] * step, 1)
+                self._on_canvas_source_transformed(src.id)
+                self.preview_canvas.update()
+                return
+        super().keyPressEvent(event)
 
     def toggle_recording(self) -> None:
         if self.outputs.is_recording:
@@ -1309,9 +1357,11 @@ class MainWindow(QMainWindow):
         if self.replay_buffer.is_active:
             self.btn_replay.setText(f"💾  SAVE CLIP ({self.replay_buffer.buffered_seconds:.0f}s)")
             self.btn_replay.setObjectName("replayBtnActive")
+            self.btn_stop_replay.setVisible(True)
         else:
             self.btn_replay.setText(f"⏪  REPLAY ({self.project.recording.replay_buffer_seconds}s)")
             self.btn_replay.setObjectName("replayBtn")
+            self.btn_stop_replay.setVisible(False)
         self.btn_replay.style().unpolish(self.btn_replay)
         self.btn_replay.style().polish(self.btn_replay)
 

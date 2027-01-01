@@ -44,6 +44,13 @@ def find_ffmpeg() -> Optional[str]:
     return shutil.which("ffmpeg")
 
 
+def _no_window_kwargs() -> dict:
+    """Prevent flashing black cmd.exe windows on Windows when spawning FFmpeg from a GUI app."""
+    if os.name == "nt":
+        return {"creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)}
+    return {}
+
+
 class FFmpegOutputPipeline:
     """Feeds raw BGR24 video frames + s16le stereo PCM audio into a single FFmpeg process."""
 
@@ -63,6 +70,7 @@ class FFmpegOutputPipeline:
         container: str = "mp4",
         keyframe_interval_sec: int = 2,
         crf: Optional[int] = None,
+        realtime_pace: bool = True,
     ):
         self.mode = mode
         self.target = target
@@ -78,10 +86,14 @@ class FFmpegOutputPipeline:
         self.container = container
         self.keyframe_interval_sec = max(1, int(keyframe_interval_sec))
         self.crf = crf
+        self.realtime_pace = bool(realtime_pace)
 
         self._proc: Optional[subprocess.Popen] = None
         self._video_queue: queue.Queue[Optional[bytes]] = queue.Queue(maxsize=60)
         self._audio_queue: queue.Queue[Optional[bytes]] = queue.Queue(maxsize=160)
+        self._latest_frame_lock = threading.Lock()
+        self._latest_frame_bytes: Optional[bytes] = None
+        self._stop_video_event = threading.Event()
         self._video_thread: Optional[threading.Thread] = None
         self._audio_thread: Optional[threading.Thread] = None
         self._stderr_thread: Optional[threading.Thread] = None
@@ -154,7 +166,6 @@ class FFmpegOutputPipeline:
         ]
 
         if self.mode == "record" and self.crf is not None and self.video_codec in ("libx264", "libx265"):
-            # Crisp perceptual quality mode for desktop & screen recordings
             cmd += [
                 "-crf", str(max(10, min(32, int(self.crf)))),
                 "-maxrate", f"{self.video_bitrate_kbps}k",
@@ -187,6 +198,7 @@ class FFmpegOutputPipeline:
             stderr=subprocess.PIPE,
             pass_fds=pass_fds,
             bufsize=0,
+            **_no_window_kwargs(),
         )
 
         if self._audio_r_fd is not None:
@@ -198,6 +210,8 @@ class FFmpegOutputPipeline:
 
         self._running = True
         self._paused = False
+        self._stop_video_event.clear()
+        self._latest_frame_bytes = None
         self._start_time = time.perf_counter()
         self._paused_accum = 0.0
         self.frames_written = 0
@@ -223,10 +237,15 @@ class FFmpegOutputPipeline:
         if not frame_bgr.flags["C_CONTIGUOUS"]:
             frame_bgr = np.ascontiguousarray(frame_bgr)
         raw = frame_bgr.tobytes()
-        try:
-            self._video_queue.put_nowait(raw)
-        except queue.Full:
-            self.dropped_frames += 1
+
+        if self.realtime_pace:
+            with self._latest_frame_lock:
+                self._latest_frame_bytes = raw
+        else:
+            try:
+                self._video_queue.put_nowait(raw)
+            except queue.Full:
+                self.dropped_frames += 1
 
     def push_audio_pcm(self, pcm_bytes: bytes) -> None:
         if not self._running or self._paused:
@@ -242,12 +261,32 @@ class FFmpegOutputPipeline:
         assert self._proc is not None and self._proc.stdin is not None
         stdin = self._proc.stdin
         try:
-            while True:
-                item = self._video_queue.get()
-                if item is None:
-                    break
-                stdin.write(item)
-                self.frames_written += 1
+            if self.realtime_pace:
+                # Wallclock-paced exact CFR writer: prevents A/V lip-sync drift on slower CPUs
+                interval = 1.0 / float(self.fps)
+                next_tick = time.perf_counter()
+                while not self._stop_video_event.is_set():
+                    if not self._paused:
+                        with self._latest_frame_lock:
+                            frame = self._latest_frame_bytes
+                        if frame is not None:
+                            stdin.write(frame)
+                            self.frames_written += 1
+                    next_tick += interval
+                    now = time.perf_counter()
+                    if next_tick < now - interval * 3:
+                        self.dropped_frames += 1
+                        next_tick = now
+                    delay = next_tick - now
+                    if delay > 0:
+                        self._stop_video_event.wait(delay)
+            else:
+                while True:
+                    item = self._video_queue.get()
+                    if item is None:
+                        break
+                    stdin.write(item)
+                    self.frames_written += 1
         except (BrokenPipeError, OSError) as exc:
             self.last_error = f"Video pipe closed: {exc}"
             self._running = False
@@ -351,6 +390,7 @@ class FFmpegOutputPipeline:
     def stop(self, timeout: float = 8.0) -> int:
         self._running = False
         self._paused = False
+        self._stop_video_event.set()
         for q in (self._video_queue, self._audio_queue):
             try:
                 q.put(None, timeout=0.5)

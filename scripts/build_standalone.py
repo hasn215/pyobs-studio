@@ -1,15 +1,16 @@
-"""Cross-platform PyInstaller builder for PyOBS Studio (bundles FFmpeg + PortAudio)."""
+"""Cross-platform PyInstaller builder for Studio One / PyOBS Studio (bundles FFmpeg, PortAudio, and Face Cascade)."""
 
 from __future__ import annotations
 
+import importlib.util
 import os
 import platform
 import shutil
 import stat
 import subprocess
 import sys
-import zipfile
 import tarfile
+import zipfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -36,7 +37,6 @@ def _resolve_ffmpeg() -> Path:
 
 
 def _stage_ffmpeg() -> Path:
-    """Copy ffmpeg to a clean staging path with canonical filename (ffmpeg or ffmpeg.exe)."""
     src = _resolve_ffmpeg()
     staging = BUILD_DIR / "ffmpeg_bin"
     staging.mkdir(parents=True, exist_ok=True)
@@ -49,12 +49,25 @@ def _stage_ffmpeg() -> Path:
     return dst
 
 
+def _resolve_haar_cascade() -> Path | None:
+    try:
+        import cv2
+
+        xml = Path(cv2.data.haarcascades) / "haarcascade_frontalface_default.xml"
+        if xml.is_file():
+            return xml
+    except Exception:
+        pass
+    return None
+
+
 def build() -> Path:
     ffmpeg_bin = _stage_ffmpeg()
+    haar_xml = _resolve_haar_cascade()
     sep = ";" if os.name == "nt" else ":"
 
-    import importlib.util
-
+    # Note: Do NOT pass --collect-data PyQt6; PyInstaller's built-in PyQt6 hook handles
+    # required plugins/frameworks cleanly and avoids macOS .framework symlink collisions.
     cmd = [
         sys.executable,
         "-m",
@@ -64,7 +77,7 @@ def build() -> Path:
         "--windowed",
         "--onedir",
         "--name",
-        "PyOBS-Studio",
+        "Studio-One",
         "--add-binary",
         f"{ffmpeg_bin}{sep}bin",
         "--hidden-import",
@@ -81,11 +94,14 @@ def build() -> Path:
         "sounddevice",
         "--hidden-import",
         "psutil",
-        "--collect-data",
-        "PyQt6",
     ]
+
+    if haar_xml is not None:
+        cmd += ["--add-data", f"{haar_xml}{sep}cv2/data"]
+
     if importlib.util.find_spec("_sounddevice_data") is not None:
         cmd += ["--collect-binaries", "_sounddevice_data"]
+
     cmd.append(str(ROOT / "main.py"))
 
     print("Running PyInstaller:", " ".join(cmd))
@@ -96,16 +112,15 @@ def build() -> Path:
     arch = platform.machine().lower()
 
     if sys_name == "windows":
-        archive = RELEASE_DIR / "PyOBS-Studio-Windows.zip"
-        src_dir = DIST_DIR / "PyOBS-Studio"
-        _zip_directory(src_dir, archive, root_folder="PyOBS-Studio")
+        archive = RELEASE_DIR / "Studio-One-Windows.zip"
+        src_dir = DIST_DIR / "Studio-One"
+        _zip_directory(src_dir, archive, root_folder="Studio-One")
         print(f"Created Windows archive: {archive}")
         return archive
 
     if sys_name == "darwin":
-        archive = RELEASE_DIR / f"PyOBS-Studio-macOS-{arch}.zip"
-        app_bundle = DIST_DIR / "PyOBS-Studio.app"
-        # Use ditto on macOS to preserve .app symlinks & permissions cleanly
+        archive = RELEASE_DIR / f"Studio-One-macOS-{arch}.zip"
+        app_bundle = DIST_DIR / "Studio-One.app"
         subprocess.run(
             ["ditto", "-c", "-k", "--sequesterRsrc", "--keepParent", str(app_bundle), str(archive)],
             check=True,
@@ -113,10 +128,10 @@ def build() -> Path:
         print(f"Created macOS archive: {archive}")
         return archive
 
-    archive = RELEASE_DIR / f"PyOBS-Studio-Linux-{arch}.tar.gz"
-    src_dir = DIST_DIR / "PyOBS-Studio"
+    archive = RELEASE_DIR / f"Studio-One-Linux-{arch}.tar.gz"
+    src_dir = DIST_DIR / "Studio-One"
     with tarfile.open(archive, "w:gz") as tf:
-        tf.add(src_dir, arcname="PyOBS-Studio")
+        tf.add(src_dir, arcname="Studio-One")
     print(f"Created Linux archive: {archive}")
     return archive
 

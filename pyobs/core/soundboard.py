@@ -115,7 +115,7 @@ def load_audio_file_pcm(path: str, sample_rate: int = 48000) -> Optional[np.ndar
     """Load any WAV/MP3/OGG/FLAC audio file as stereo float32 PCM using FFmpeg or wave."""
     if not path or not os.path.isfile(path):
         return None
-    from pyobs.core.output import find_ffmpeg
+    from pyobs.core.output import _no_window_kwargs, find_ffmpeg
 
     ffmpeg_bin = find_ffmpeg()
     if ffmpeg_bin:
@@ -133,6 +133,7 @@ def load_audio_file_pcm(path: str, sample_rate: int = 48000) -> Optional[np.ndar
                 capture_output=True,
                 timeout=15,
                 check=True,
+                **_no_window_kwargs(),
             )
             arr = np.frombuffer(proc.stdout, dtype=np.float32)
             if len(arr) >= 2:

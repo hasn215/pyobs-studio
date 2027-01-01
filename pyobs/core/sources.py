@@ -267,32 +267,45 @@ class TextSource(BaseSource):
 
 
 class TimerSource(BaseSource):
-    """Live Countdown Timer, Digital Clock, or Stopwatch overlay source."""
+    """Live Countdown Timer, Digital Clock, or Stopwatch overlay source with pause/reset support."""
 
     def __init__(self, config: SourceConfig):
         super().__init__(config)
-        self._start_ts = time.perf_counter()
+        self._elapsed_sec: float = 0.0
+        self._last_tick_ts: float = time.perf_counter()
+        self._reset_token: int = int(config.settings.get("reset_token", 0))
         self._last_text = ""
         self._cached: Optional[np.ndarray] = None
         self._cache_size: Tuple[int, int] = (0, 0)
 
     def reset_timer(self) -> None:
-        self._start_ts = time.perf_counter()
+        self._elapsed_sec = 0.0
+        self._last_tick_ts = time.perf_counter()
 
     def _compute_text(self) -> str:
         s = self.config.settings
+        token = int(s.get("reset_token", 0))
+        if token != self._reset_token:
+            self._reset_token = token
+            self.reset_timer()
+
+        now = time.perf_counter()
+        dt = max(0.0, now - self._last_tick_ts)
+        self._last_tick_ts = now
+        if bool(s.get("running", True)):
+            self._elapsed_sec += dt
+
         mode = str(s.get("mode", "countdown"))
         prefix = str(s.get("prefix", ""))
         if mode == "clock":
             return f"{prefix}{datetime.now().strftime('%H:%M:%S')}"
-        elapsed = time.perf_counter() - self._start_ts
         if mode == "stopwatch":
-            sec = max(0, int(elapsed))
+            sec = max(0, int(self._elapsed_sec))
             m, r = divmod(sec, 60)
             h, m = divmod(m, 60)
             return f"{prefix}{h:02d}:{m:02d}:{r:02d}"
         dur = max(1, int(s.get("duration_sec", 300)))
-        rem = max(0, int(round(dur - elapsed)))
+        rem = max(0, int(round(dur - self._elapsed_sec)))
         if rem <= 0:
             return str(s.get("done_text", "WE ARE LIVE!"))
         m, r = divmod(rem, 60)

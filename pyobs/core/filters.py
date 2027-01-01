@@ -15,15 +15,27 @@ _FACE_CASCADE: Optional[cv2.CascadeClassifier] = None
 _FACE_TRACK_STATE: Dict[str, Tuple[float, float, float]] = {}
 
 
+import sys
+
+
 def _get_face_cascade() -> Optional[cv2.CascadeClassifier]:
     global _FACE_CASCADE
     if _FACE_CASCADE is None:
+        candidates = []
+        meipass = getattr(sys, "_MEIPASS", None)
+        if meipass:
+            candidates.append(os.path.join(meipass, "cv2", "data", "haarcascade_frontalface_default.xml"))
         try:
-            xml = os.path.join(cv2.data.haarcascades, "haarcascade_frontalface_default.xml")
-            if os.path.isfile(xml):
-                _FACE_CASCADE = cv2.CascadeClassifier(xml)
+            candidates.append(os.path.join(cv2.data.haarcascades, "haarcascade_frontalface_default.xml"))
         except Exception:
-            _FACE_CASCADE = None
+            pass
+        for xml in candidates:
+            if os.path.isfile(xml):
+                try:
+                    _FACE_CASCADE = cv2.CascadeClassifier(xml)
+                    break
+                except Exception:
+                    pass
     return _FACE_CASCADE
 
 
