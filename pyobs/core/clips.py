@@ -332,7 +332,7 @@ def optimize_performance(set_high_priority: bool = True, close_competing: bool =
     return "  •  ".join(notes) or "Optimized!"
 
 
-def check_github_updates(repo: str = "hasn215/pyobs-studio", current_version: str = "3.0.0") -> Tuple[bool, str, str]:
+def check_github_updates(repo: str = "hasn215/studio-one", current_version: str = "3.0.0") -> Tuple[bool, str, str]:
     """Check GitHub Releases for a newer version. Returns (has_update, latest_tag, release_url)."""
     url = f"https://api.github.com/repos/{repo}/releases/latest"
     req = urllib.request.Request(url, headers={"User-Agent": "StudioOne-Updater"})

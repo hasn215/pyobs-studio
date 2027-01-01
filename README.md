@@ -2,7 +2,7 @@
 
 A calm, ultra-user-friendly **Game Recorder, Clips & Trimmer Studio, 12-Voice Changer, Discord Compressor, and Live Broadcaster** — designed to feel effortless (not cluttered like OBS), with zero Python or FFmpeg setup required.
 
-> **Ready-to-run standalone downloads** for **Windows (`.exe`)**, **macOS (`.app`)**, and **Linux** (with Python, FFmpeg, PortAudio, and Face Tracking bundled inside) are on the [Releases](https://github.com/hasn215/pyobs-studio/releases) page.
+> **Ready-to-run standalone downloads** for **Windows (`.exe`)**, **macOS (`.app`)**, and **Linux** (with Python, FFmpeg, PortAudio, and Face Tracking bundled inside) are on the [Releases](https://github.com/hasn215/studio-one/releases) page.
 
 ---
 
@@ -21,7 +21,7 @@ A calm, ultra-user-friendly **Game Recorder, Clips & Trimmer Studio, 12-Voice Ch
 
 ## Download & Launch (No Python Needed)
 
-1. Open [**Releases**](https://github.com/hasn215/pyobs-studio/releases) and download your OS archive:
+1. Open [**Releases**](https://github.com/hasn215/studio-one/releases) and download your OS archive:
    - **Windows:** `Studio-One-Windows.zip` → unzip and double-click **`Studio-One.exe`** *(if SmartScreen prompts on first launch, click **More info → Run anyway**)*
    - **macOS (Apple Silicon):** `Studio-One-macOS-arm64.zip` → unzip and open **`Studio-One.app`**
    - **Linux:** `Studio-One-Linux-x86_64.tar.gz` → extract and run `./Studio-One/Studio-One`

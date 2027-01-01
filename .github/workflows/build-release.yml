@@ -1,4 +1,4 @@
-name: Build Standalone Studio One (PyOBS)
+name: Build Standalone Studio One
 
 on:
   push:

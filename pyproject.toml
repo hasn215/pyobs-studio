@@ -3,9 +3,9 @@ requires = ["setuptools>=68.0"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "pyobs-studio"
-version = "1.0.0"
-description = "Open-source Python broadcast studio (OBS-inspired) built with PyQt6, OpenCV, and FFmpeg"
+name = "studio-one"
+version = "3.0.0"
+description = "Studio One — User-friendly game recorder, clips & lossless trimmer, 12-voice changer, Discord compressor, and live broadcaster"
 requires-python = ">=3.10"
 dependencies = [
     "PyQt6>=6.6.0",
@@ -18,7 +18,7 @@ dependencies = [
 ]
 
 [project.scripts]
-pyobs-studio = "pyobs.app:main"
+studio-one = "pyobs.app:main"
 
 [tool.setuptools.packages.find]
 include = ["pyobs*"]
