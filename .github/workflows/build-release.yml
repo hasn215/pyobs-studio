@@ -71,6 +71,18 @@ jobs:
       - name: Build standalone package
         run: python scripts/build_standalone.py
 
+      - name: Build 1-click Windows Installer (Inno Setup)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ver = "${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || 'v3.1.0' }}".TrimStart('v')
+          $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path $iscc)) {
+            choco install innosetup -y --no-progress
+          }
+          & $iscc "/DAppVersion=$ver" "installer\studio_one.iss"
+          Get-ChildItem release
+
       - name: Upload workflow artifact
         uses: actions/upload-artifact@v4
         with:
@@ -81,7 +93,7 @@ jobs:
       - name: Attach to GitHub Release immediately
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || 'v3.0.0' }}
-          name: Studio One ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || 'v3.0.0' }}
+          tag_name: ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || 'v3.1.0' }}
+          name: Studio One ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || 'v3.1.0' }}
           generate_release_notes: true
           files: release/*

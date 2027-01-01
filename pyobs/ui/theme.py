@@ -382,16 +382,18 @@ QPushButton#voicePillOff {{
     background-color: {p['surface2']};
     border: 1px solid {p['border']};
     color: {p['muted']};
-    border-radius: 16px;
-    padding: 6px 14px;
+    border-radius: 14px;
+    padding: 5px 8px;
+    font-size: 11px;
     font-weight: 700;
 }}
 QPushButton#voicePillOn {{
     background-color: {p['voice']};
     border: 1px solid {p['voice_hover']};
     color: #ffffff;
-    border-radius: 16px;
-    padding: 6px 14px;
+    border-radius: 14px;
+    padding: 5px 8px;
+    font-size: 11px;
     font-weight: 800;
 }}
 

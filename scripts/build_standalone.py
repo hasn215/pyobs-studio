@@ -99,6 +99,16 @@ def build() -> Path:
     if haar_xml is not None:
         cmd += ["--add-data", f"{haar_xml}{sep}cv2/data"]
 
+    icon_png = ROOT / "assets" / "studio_one.png"
+    icon_ico = ROOT / "assets" / "studio_one.ico"
+    icon_icns = ROOT / "assets" / "studio_one.icns"
+    if icon_png.is_file():
+        cmd += ["--add-data", f"{icon_png}{sep}assets"]
+    if platform.system().lower() == "windows" and icon_ico.is_file():
+        cmd += ["--icon", str(icon_ico)]
+    elif platform.system().lower() == "darwin" and icon_icns.is_file():
+        cmd += ["--icon", str(icon_icns)]
+
     if importlib.util.find_spec("_sounddevice_data") is not None:
         cmd += ["--collect-binaries", "_sounddevice_data"]
 

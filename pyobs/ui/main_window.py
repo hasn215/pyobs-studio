@@ -95,6 +95,20 @@ def _format_hms(seconds: float) -> str:
 
 
 def _make_app_icon() -> QIcon:
+    import sys as _sys
+    from pathlib import Path
+
+    candidates = []
+    meipass = getattr(_sys, "_MEIPASS", None)
+    if meipass:
+        candidates.append(Path(meipass) / "assets" / "studio_one.png")
+    candidates.append(Path(__file__).resolve().parents[2] / "assets" / "studio_one.png")
+    for icon_path in candidates:
+        if icon_path.is_file():
+            ico = QIcon(str(icon_path))
+            if not ico.isNull():
+                return ico
+
     pix = QPixmap(64, 64)
     pix.fill(Qt.GlobalColor.transparent)
     p = QPainter(pix)
