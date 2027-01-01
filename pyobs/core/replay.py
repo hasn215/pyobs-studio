@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import queue
 import threading
 import time
 from collections import deque
@@ -19,12 +20,12 @@ from pyobs.models import AudioSettings, RecordingSettings, VideoSettings
 
 
 class ReplayBuffer:
-    """Rolling ring buffer of Program video (JPEG compressed) + stereo PCM audio."""
+    """Rolling ring buffer of Program video (async JPEG compressed) + stereo PCM audio."""
 
     def __init__(self, compositor: SceneCompositor, mixer: AudioMixer, duration_sec: int = 30):
         self.compositor = compositor
         self.mixer = mixer
-        self.duration_sec = max(5, min(120, int(duration_sec)))
+        self.duration_sec = max(5, min(300, int(duration_sec)))
         self._lock = threading.Lock()
         self._video_buf: Deque[Tuple[float, bytes]] = deque()
         self._audio_buf: Deque[Tuple[float, bytes]] = deque()
@@ -32,10 +33,12 @@ class ReplayBuffer:
         self._width = 1280
         self._height = 720
         self._fps = 30
+        self._enc_queue: queue.Queue[Optional[Tuple[np.ndarray, float]]] = queue.Queue(maxsize=3)
+        self._enc_thread: Optional[threading.Thread] = None
 
     def start(self, video: VideoSettings, duration_sec: Optional[int] = None) -> None:
         if duration_sec is not None:
-            self.duration_sec = max(5, min(120, int(duration_sec)))
+            self.duration_sec = max(5, min(300, int(duration_sec)))
         self._width = video.output_width
         self._height = video.output_height
         self._fps = video.fps
@@ -44,7 +47,14 @@ class ReplayBuffer:
         with self._lock:
             self._video_buf.clear()
             self._audio_buf.clear()
+        while not self._enc_queue.empty():
+            try:
+                self._enc_queue.get_nowait()
+            except queue.Empty:
+                break
         self._active = True
+        self._enc_thread = threading.Thread(target=self._encode_loop, daemon=True)
+        self._enc_thread.start()
         self.compositor.add_program_callback(self._on_video)
         self.mixer.add_pcm_callback(self._on_audio)
 
@@ -54,6 +64,13 @@ class ReplayBuffer:
         self._active = False
         self.compositor.remove_program_callback(self._on_video)
         self.mixer.remove_pcm_callback(self._on_audio)
+        try:
+            self._enc_queue.put_nowait(None)
+        except queue.Full:
+            pass
+        if self._enc_thread is not None and self._enc_thread.is_alive():
+            self._enc_thread.join(timeout=1.0)
+        self._enc_thread = None
         with self._lock:
             self._video_buf.clear()
             self._audio_buf.clear()
@@ -72,15 +89,36 @@ class ReplayBuffer:
     def _on_video(self, frame_bgr: np.ndarray, ts: float) -> None:
         if not self._active:
             return
-        # Compact JPEG encoding (~50KB per 1080p frame -> ~45MB for 30s @ 30fps)
-        ok, enc = cv2.imencode(".jpg", frame_bgr, [int(cv2.IMWRITE_JPEG_QUALITY), 88])
-        if not ok:
-            return
-        cutoff = ts - self.duration_sec
-        with self._lock:
-            self._video_buf.append((ts, enc.tobytes()))
-            while self._video_buf and self._video_buf[0][0] < cutoff:
-                self._video_buf.popleft()
+        # Non-blocking handoff to background JPEG worker (adds ~0ms to compositor!)
+        try:
+            self._enc_queue.put_nowait((frame_bgr, ts))
+        except queue.Full:
+            try:
+                self._enc_queue.get_nowait()
+            except queue.Empty:
+                pass
+            try:
+                self._enc_queue.put_nowait((frame_bgr, ts))
+            except queue.Full:
+                pass
+
+    def _encode_loop(self) -> None:
+        while self._active:
+            try:
+                item = self._enc_queue.get(timeout=0.1)
+            except queue.Empty:
+                continue
+            if item is None:
+                break
+            frame_bgr, ts = item
+            ok, enc = cv2.imencode(".jpg", frame_bgr, [int(cv2.IMWRITE_JPEG_QUALITY), 85])
+            if not ok:
+                continue
+            cutoff = ts - self.duration_sec
+            with self._lock:
+                self._video_buf.append((ts, enc.tobytes()))
+                while self._video_buf and self._video_buf[0][0] < cutoff:
+                    self._video_buf.popleft()
 
     def _on_audio(self, pcm_bytes: bytes) -> None:
         if not self._active:
@@ -100,6 +138,10 @@ class ReplayBuffer:
         explicit_path: Optional[str] = None,
     ) -> str:
         """Flush buffered frames + audio to an MP4 replay file via FFmpeg."""
+        # Briefly wait up to 0.25s for any just-queued frames to finish encoding
+        deadline = time.perf_counter() + 0.25
+        while not self._enc_queue.empty() and time.perf_counter() < deadline:
+            time.sleep(0.005)
         with self._lock:
             v_snap = list(self._video_buf)
             a_snap = list(self._audio_buf)

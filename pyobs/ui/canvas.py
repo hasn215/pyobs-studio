@@ -26,7 +26,9 @@ class BroadcastCanvasWidget(QWidget):
     def __init__(self, interactive: bool = True, parent: Optional[QWidget] = None):
         super().__init__(parent)
         self.interactive = interactive
-        self._frame_rgb: Optional[np.ndarray] = None
+        self._last_src_frame: Optional[np.ndarray] = None
+        self._last_disp_size: Tuple[int, int] = (0, 0)
+        self._frame_buf: Optional[np.ndarray] = None
         self._qimage: Optional[QImage] = None
         self._canvas_w: int = 1280
         self._canvas_h: int = 720
@@ -57,11 +59,29 @@ class BroadcastCanvasWidget(QWidget):
     def update_frame(self, frame_bgr: Optional[np.ndarray]) -> None:
         if frame_bgr is None or frame_bgr.size == 0:
             return
-        self._canvas_h, self._canvas_w = frame_bgr.shape[:2]
-        rgb = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2RGB)
-        self._frame_rgb = np.ascontiguousarray(rgb)
-        h, w, ch = self._frame_rgb.shape
-        self._qimage = QImage(self._frame_rgb.data, w, h, ch * w, QImage.Format.Format_RGB888)
+        fh, fw = frame_bgr.shape[:2]
+        self._canvas_h, self._canvas_w = fh, fw
+
+        # Compute exact widget display pixel size so Qt does a fast 1:1 blit instead of CPU scaling 1080p
+        vr = self._video_rect()
+        dpr = max(1.0, float(self.devicePixelRatioF()))
+        disp_w = max(2, min(fw, int(round(vr.width() * dpr))))
+        disp_h = max(2, min(fh, int(round(vr.height() * dpr))))
+
+        # Skip redundant work when compositor hasn't produced a new frame and widget wasn't resized
+        if frame_bgr is self._last_src_frame and (disp_w, disp_h) == self._last_disp_size:
+            return
+        self._last_src_frame = frame_bgr
+        self._last_disp_size = (disp_w, disp_h)
+
+        if disp_w < fw or disp_h < fh:
+            preview_bgr = cv2.resize(frame_bgr, (disp_w, disp_h), interpolation=cv2.INTER_LINEAR)
+        else:
+            preview_bgr = frame_bgr
+
+        self._frame_buf = np.ascontiguousarray(preview_bgr)
+        h, w, ch = self._frame_buf.shape
+        self._qimage = QImage(self._frame_buf.data, w, h, ch * w, QImage.Format.Format_BGR888)
         self.update()
 
     def _video_rect(self) -> QRectF:
@@ -137,16 +157,22 @@ class BroadcastCanvasWidget(QWidget):
 
     def paintEvent(self, _event) -> None:
         painter = QPainter(self)
-        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
-        painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
         painter.fillRect(self.rect(), QColor("#0d1017"))
 
         vr = self._video_rect()
         # Subtle stage border
         painter.fillRect(vr, QColor("#000000"))
         if self._qimage is not None:
+            # Image is already pre-scaled to display pixels; fast 1:1 blit avoids slow Qt software resampling
+            dpr = max(1.0, float(self.devicePixelRatioF()))
+            needs_smooth = (
+                abs(self._qimage.width() - vr.width() * dpr) > 2.0
+                or abs(self._qimage.height() - vr.height() * dpr) > 2.0
+            )
+            painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, needs_smooth)
             painter.drawImage(vr, self._qimage)
 
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
         if getattr(self, "show_grid", False):
             painter.setPen(QPen(QColor(255, 255, 255, 38), 1, Qt.PenStyle.DashLine))
             for frac in (1 / 3, 2 / 3):

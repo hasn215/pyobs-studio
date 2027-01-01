@@ -364,11 +364,14 @@ _FILTER_DISPATCH = {
 
 
 def apply_filters(frame_bgra: np.ndarray, filters: List[FilterConfig]) -> np.ndarray:
-    """Apply all enabled filters in order to a BGRA frame."""
+    """Apply all enabled filters in order to a BGR or BGRA frame."""
+    active = [flt for flt in filters if flt.enabled]
+    if not active:
+        return frame_bgra
     result = frame_bgra
-    for flt in filters:
-        if not flt.enabled:
-            continue
+    if result.ndim == 3 and result.shape[2] == 3:
+        result = cv2.cvtColor(result, cv2.COLOR_BGR2BGRA)
+    for flt in active:
         if flt.filter_type == FilterType.FACE_TRACK.value:
             result = apply_face_track(result, flt.params, filter_id=flt.id)
             continue

@@ -1342,7 +1342,9 @@ class MainWindow(QMainWindow):
     # Live UI Tick (~30 Hz)
     # ------------------------------------------------------------------
     def _on_ui_tick(self) -> None:
-        if self.pages.currentIndex() == 0:
+        visible = self.isVisible() and not self.isMinimized()
+        page_idx = self.pages.currentIndex()
+        if visible and page_idx == 0:
             prog, prev = self.compositor.get_latest_frames()
             if self.project.studio_mode:
                 if prev is not None:
@@ -1352,8 +1354,10 @@ class MainWindow(QMainWindow):
             elif prog is not None:
                 self.preview_canvas.update_frame(prog)
 
-        self.audio_mixer_widget.refresh_meters()
-        self.master_meter.set_reading(self.mixer.get_master_meter())
+        if visible:
+            if page_idx == 3:
+                self.audio_mixer_widget.refresh_meters()
+            self.master_meter.set_reading(self.mixer.get_master_meter())
 
         err = self.outputs.check_errors()
         if err:
@@ -1361,25 +1365,48 @@ class MainWindow(QMainWindow):
             self._set_status(err)
 
         if self.outputs.is_streaming:
-            self.lbl_live.setText(f"● LIVE {_format_hms(self.outputs.streaming_elapsed)}")
-            self.lbl_live.setStyleSheet("color: #4ade80; font-size: 11px; font-weight: 800; background: transparent;")
+            live_mode = "live"
+            live_txt = f"● LIVE {_format_hms(self.outputs.streaming_elapsed)}"
+            live_css = "color: #4ade80; font-size: 11px; font-weight: 800; background: transparent;"
         else:
-            self.lbl_live.setText("● OFFLINE")
-            self.lbl_live.setStyleSheet("color: #6b7285; font-size: 11px; font-weight: 700; background: transparent;")
+            live_mode = "off"
+            live_txt = "● OFFLINE"
+            live_css = "color: #6b7285; font-size: 11px; font-weight: 700; background: transparent;"
+
+        if getattr(self, "_last_live_txt", None) != live_txt:
+            self._last_live_txt = live_txt
+            self.lbl_live.setText(live_txt)
+        if getattr(self, "_last_live_mode", None) != live_mode:
+            self._last_live_mode = live_mode
+            self.lbl_live.setStyleSheet(live_css)
 
         if self.outputs.is_recording:
             paused = self.outputs.is_recording_paused
+            rec_mode = "paused" if paused else "rec"
             tag = "PAUSED" if paused else "REC"
             col = "#fbbf24" if paused else "#f97316"
-            self.lbl_rec.setText(f"● {tag} {_format_hms(self.outputs.recording_elapsed)}")
-            self.lbl_rec.setStyleSheet(f"color: {col}; font-size: 11px; font-weight: 800; background: transparent;")
+            rec_txt = f"● {tag} {_format_hms(self.outputs.recording_elapsed)}"
+            rec_css = f"color: {col}; font-size: 11px; font-weight: 800; background: transparent;"
         elif self.replay_buffer.is_active:
-            self.lbl_rec.setText(f"⏪ {self.replay_buffer.buffered_seconds:.0f}s")
-            self.lbl_rec.setStyleSheet("color: #a78bfa; font-size: 11px; font-weight: 800; background: transparent;")
-            self.btn_replay.setText(f"💾  Save Replay ({self.replay_buffer.buffered_seconds:.0f}s)")
+            sec = int(self.replay_buffer.buffered_seconds)
+            rec_mode = "replay"
+            rec_txt = f"⏪ {sec}s"
+            rec_css = "color: #a78bfa; font-size: 11px; font-weight: 800; background: transparent;"
+            replay_btn_txt = f"💾  Save Replay ({sec}s)"
+            if getattr(self, "_last_replay_btn_txt", None) != replay_btn_txt:
+                self._last_replay_btn_txt = replay_btn_txt
+                self.btn_replay.setText(replay_btn_txt)
         else:
-            self.lbl_rec.setText("● READY")
-            self.lbl_rec.setStyleSheet("color: #8e99b3; font-size: 11px; font-weight: 800; background: transparent;")
+            rec_mode = "ready"
+            rec_txt = "● READY"
+            rec_css = "color: #8e99b3; font-size: 11px; font-weight: 800; background: transparent;"
+
+        if getattr(self, "_last_rec_txt", None) != rec_txt:
+            self._last_rec_txt = rec_txt
+            self.lbl_rec.setText(rec_txt)
+        if getattr(self, "_last_rec_mode", None) != rec_mode:
+            self._last_rec_mode = rec_mode
+            self.lbl_rec.setStyleSheet(rec_css)
 
         self._cpu_tick += 1
         if self._cpu_tick % 12 == 0:
@@ -1399,7 +1426,7 @@ class MainWindow(QMainWindow):
                 self.outputs.dropped_frames,
                 rtmp_txt,
             )
-        self.lbl_fps.setText(f"{self.compositor.actual_fps:.0f} FPS")
+            self.lbl_fps.setText(f"{self.compositor.actual_fps:.0f} FPS")
 
     def closeEvent(self, event) -> None:
         self._ui_timer.stop()

@@ -15,10 +15,10 @@ from pyobs.core.transitions import blend_transition
 from pyobs.models import SceneConfig, SourceConfig, StudioProject, TransitionType
 
 
-def alpha_blit(canvas_bgr: np.ndarray, src_bgra: np.ndarray, x: int, y: int, opacity: float = 1.0) -> None:
-    """Alpha-composite BGRA source onto BGR canvas in-place with bounds clipping."""
+def alpha_blit(canvas_bgr: np.ndarray, src_frame: np.ndarray, x: int, y: int, opacity: float = 1.0) -> None:
+    """Alpha-composite BGR or BGRA source onto BGR canvas in-place with bounds clipping."""
     ch, cw = canvas_bgr.shape[:2]
-    sh, sw = src_bgra.shape[:2]
+    sh, sw = src_frame.shape[:2]
 
     # Destination overlap rectangle
     dx1 = max(0, x)
@@ -34,13 +34,21 @@ def alpha_blit(canvas_bgr: np.ndarray, src_bgra: np.ndarray, x: int, y: int, opa
     sx2 = sx1 + (dx2 - dx1)
     sy2 = sy1 + (dy2 - dy1)
 
-    roi_src = src_bgra[sy1:sy2, sx1:sx2]
+    roi_src = src_frame[sy1:sy2, sx1:sx2]
     roi_dst = canvas_bgr[dy1:dy2, dx1:dx2]
-
-    alpha_u8 = roi_src[:, :, 3]
     op = max(0.0, min(1.0, float(opacity)))
 
-    # Fast path when fully opaque
+    # Ultra-fast path for 3-channel opaque BGR sources (Video, Screen Capture, Webcam)
+    if roi_src.ndim == 3 and roi_src.shape[2] == 3:
+        if op >= 0.999:
+            canvas_bgr[dy1:dy2, dx1:dx2] = roi_src
+        else:
+            cv2.addWeighted(roi_src, op, roi_dst, 1.0 - op, 0.0, dst=roi_dst)
+        return
+
+    alpha_u8 = roi_src[:, :, 3]
+
+    # Fast path when fully opaque BGRA
     if op >= 0.999 and alpha_u8.min() == 255:
         canvas_bgr[dy1:dy2, dx1:dx2] = roi_src[:, :, :3]
         return
@@ -51,12 +59,14 @@ def alpha_blit(canvas_bgr: np.ndarray, src_bgra: np.ndarray, x: int, y: int, opa
 
 
 def rotate_bgra(frame_bgra: np.ndarray, angle_deg: float) -> Tuple[np.ndarray, int, int]:
-    """Rotate a BGRA image around its center, expanding bounds to avoid clipping.
+    """Rotate a BGR/BGRA image around its center, expanding bounds to avoid clipping.
 
-    Returns (rotated_bgra, offset_dx, offset_dy) where offset adjusts top-left paste coordinate.
+    Returns (rotated_frame, offset_dx, offset_dy) where offset adjusts top-left paste coordinate.
     """
     if abs(angle_deg) < 0.05:
         return frame_bgra, 0, 0
+    if frame_bgra.ndim == 3 and frame_bgra.shape[2] == 3:
+        frame_bgra = cv2.cvtColor(frame_bgra, cv2.COLOR_BGR2BGRA)
     h, w = frame_bgra.shape[:2]
     cx, cy = w / 2.0, h / 2.0
     mat = cv2.getRotationMatrix2D((cx, cy), -angle_deg, 1.0)
@@ -83,6 +93,7 @@ class SceneCompositor:
     def __init__(self, project: StudioProject):
         self.project = project
         self._lock = threading.RLock()
+        self._frame_lock = threading.Lock()
         self._backends: Dict[str, BaseSource] = {}
 
         # Active transition state
@@ -154,9 +165,10 @@ class SceneCompositor:
         with self._lock:
             cw = max(64, int(self.project.video.canvas_width))
             ch = max(64, int(self.project.video.canvas_height))
-            canvas = np.zeros((ch, cw, 3), dtype=np.uint8)
             if scene is None:
-                return canvas
+                return np.zeros((ch, cw, 3), dtype=np.uint8)
+
+            canvas: Optional[np.ndarray] = None
 
             # Sources stored bottom-to-top (index 0 = background, -1 = foreground)
             for src in list(scene.sources):
@@ -165,25 +177,42 @@ class SceneCompositor:
                 tw = max(2, int(round(src.width)))
                 th = max(2, int(round(src.height)))
                 backend = self._get_or_create_backend(src)
-                frame_bgra = backend.get_frame(tw, th)
-                if frame_bgra is None or frame_bgra.size == 0:
+                frame = backend.get_frame(tw, th)
+                if frame is None or frame.size == 0:
                     continue
                 if src.filters:
-                    frame_bgra = apply_filters(frame_bgra, src.filters)
-                    if frame_bgra.size == 0:
+                    frame = apply_filters(frame, src.filters)
+                    if frame.size == 0:
                         continue
                     # Re-fit if crop changed dimensions
-                    if frame_bgra.shape[1] != tw or frame_bgra.shape[0] != th:
-                        frame_bgra = cv2.resize(frame_bgra, (tw, th), interpolation=cv2.INTER_LINEAR)
+                    if frame.shape[1] != tw or frame.shape[0] != th:
+                        frame = cv2.resize(frame, (tw, th), interpolation=cv2.INTER_LINEAR)
 
-                rot_frame, dx, dy = rotate_bgra(frame_bgra, src.rotation)
-                alpha_blit(
-                    canvas,
-                    rot_frame,
-                    int(round(src.x)) + dx,
-                    int(round(src.y)) + dy,
-                    opacity=src.opacity,
-                )
+                rot_frame, dx, dy = rotate_bgra(frame, src.rotation)
+                px = int(round(src.x)) + dx
+                py = int(round(src.y)) + dy
+
+                # Zero-overhead fast path: bottom opaque full-canvas BGR layer skips np.zeros allocation!
+                if (
+                    canvas is None
+                    and rot_frame.ndim == 3
+                    and rot_frame.shape[2] == 3
+                    and px == 0
+                    and py == 0
+                    and rot_frame.shape[1] == cw
+                    and rot_frame.shape[0] == ch
+                    and src.opacity >= 0.999
+                ):
+                    canvas = rot_frame.copy()
+                    continue
+
+                if canvas is None:
+                    canvas = np.zeros((ch, cw, 3), dtype=np.uint8)
+
+                alpha_blit(canvas, rot_frame, px, py, opacity=src.opacity)
+
+            if canvas is None:
+                return np.zeros((ch, cw, 3), dtype=np.uint8)
             return canvas
 
     def trigger_transition(
@@ -259,9 +288,11 @@ class SceneCompositor:
             else:
                 preview_frame = program_frame
 
+            callbacks = list(self._program_callbacks)
+
+        with self._frame_lock:
             self._latest_program = program_frame
             self._latest_preview = preview_frame
-            callbacks = list(self._program_callbacks)
 
         # Deliver Program frame to outputs (Recording / Streaming) outside render lock
         for cb in callbacks:
@@ -310,7 +341,7 @@ class SceneCompositor:
                 time.sleep(delay)
 
     def get_latest_frames(self) -> Tuple[Optional[np.ndarray], Optional[np.ndarray]]:
-        with self._lock:
+        with self._frame_lock:
             return self._latest_program, self._latest_preview
 
     @property

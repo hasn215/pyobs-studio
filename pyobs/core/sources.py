@@ -545,11 +545,11 @@ class ScreenCaptureSource(BaseSource):
                 try:
                     raw = sct.grab(monitors[idx])
                     arr = np.asarray(raw, dtype=np.uint8)
-                    if arr.ndim == 3 and arr.shape[2] == 4:
-                        arr = arr.copy()
-                        arr[:, :, 3] = 255
+                    if arr.ndim == 3 and arr.shape[2] >= 3:
+                        # Store contiguous 3-channel BGR (25% less bandwidth than BGRA)
+                        bgr = np.ascontiguousarray(arr[:, :, :3])
                         with self._lock:
-                            self._latest_bgra = arr
+                            self._latest_bgra = bgr
                             self._error = None
                 except Exception as exc:
                     with self._lock:
@@ -575,14 +575,23 @@ class ScreenCaptureSource(BaseSource):
             err = self._error
         if frame is None:
             return _make_placeholder_card(w, h, "Screen Capture", err or "Initializing monitor capture...")
+        sharpen = bool(self.config.settings.get("sharpen_text", True))
+        cache_key = (id(frame), w, h, sharpen)
+        if getattr(self, "_scaled_cache_key", None) == cache_key and getattr(self, "_scaled_cache", None) is not None:
+            return self._scaled_cache
         scaled = _sharp_resize(frame, w, h)
         # Subtle text crispness enhancement when downscaling desktop captures
-        if bool(self.config.settings.get("sharpen_text", True)) and (frame.shape[1] != w or frame.shape[0] != h):
+        if sharpen and (frame.shape[1] != w or frame.shape[0] != h):
             bgr = scaled[:, :, :3]
             blur = cv2.GaussianBlur(bgr, (0, 0), 1.0)
-            out = scaled.copy()
-            out[:, :, :3] = cv2.addWeighted(bgr, 1.28, blur, -0.28, 0)
-            return out
+            if scaled.shape[2] == 3:
+                out = cv2.addWeighted(bgr, 1.28, blur, -0.28, 0)
+            else:
+                out = scaled.copy()
+                out[:, :, :3] = cv2.addWeighted(bgr, 1.28, blur, -0.28, 0)
+            scaled = out
+        self._scaled_cache_key = cache_key
+        self._scaled_cache = scaled
         return scaled
 
     def close(self) -> None:
@@ -599,6 +608,8 @@ class WebcamSource(BaseSource):
         self._latest_bgra: Optional[np.ndarray] = None
         self._error: Optional[str] = None
         self._current_device: Optional[int] = None
+        self._scaled_cache_key: Optional[Tuple[int, int, int]] = None
+        self._scaled_cache: Optional[np.ndarray] = None
         self._stop_event = threading.Event()
         self._thread = threading.Thread(target=self._capture_loop, daemon=True)
         self._thread.start()
@@ -638,9 +649,8 @@ class WebcamSource(BaseSource):
 
                 ok, bgr = cap.read()
                 if ok and bgr is not None:
-                    bgra = cv2.cvtColor(bgr, cv2.COLOR_BGR2BGRA)
                     with self._lock:
-                        self._latest_bgra = bgra
+                        self._latest_bgra = bgr
                         self._error = None
                 else:
                     with self._lock:
@@ -658,7 +668,16 @@ class WebcamSource(BaseSource):
             err = self._error
         if frame is None:
             return _make_placeholder_card(w, h, "Webcam Offline", err or "Opening camera device...", accent_bgr=(90, 90, 230))
-        return _sharp_resize(frame, w, h)
+        cache_key = (id(frame), w, h)
+        if self._scaled_cache_key == cache_key and self._scaled_cache is not None:
+            return self._scaled_cache
+        if frame.shape[1] == w and frame.shape[0] == h:
+            scaled = frame
+        else:
+            scaled = cv2.resize(frame, (w, h), interpolation=cv2.INTER_LINEAR)
+        self._scaled_cache_key = cache_key
+        self._scaled_cache = scaled
+        return scaled
 
     def close(self) -> None:
         super().close()
@@ -668,65 +687,192 @@ class WebcamSource(BaseSource):
 
 
 class MediaSource(BaseSource):
+    """Hardware-friendly async video player with drift-free wallclock pacing & zero compositor blocking."""
+
     def __init__(self, config: SourceConfig):
         super().__init__(config)
-        self._cap: Optional[cv2.VideoCapture] = None
-        self._loaded_path: str = ""
-        self._last_frame_time: float = 0.0
-        self._video_fps: float = 30.0
-        self._last_frame: Optional[np.ndarray] = None
+        self._lock = threading.Lock()
+        self._latest_bgr: Optional[np.ndarray] = None
+        self._latest_size: Tuple[int, int] = (0, 0)
+        self._target_size: Tuple[int, int] = (1280, 720)
+        self._error: Optional[str] = None
+        self._last_access_time: float = time.perf_counter()
+        self._first_frame_event = threading.Event()
+        self._wake_event = threading.Event()
+        self._stop_event = threading.Event()
+        self._placeholder_key: Optional[Tuple[int, int, str]] = None
+        self._placeholder_frame: Optional[np.ndarray] = None
+        self._thread = threading.Thread(target=self._decode_loop, daemon=True)
+        self._thread.start()
 
-    def _ensure_open(self, path: str) -> bool:
-        if path == self._loaded_path and self._cap is not None and self._cap.isOpened():
-            return True
-        if self._cap is not None:
-            self._cap.release()
-            self._cap = None
-        self._loaded_path = path
-        if not path or not os.path.isfile(path):
-            return False
-        cap = cv2.VideoCapture(path)
-        if not cap.isOpened():
-            cap.release()
-            return False
-        fps = cap.get(cv2.CAP_PROP_FPS)
-        self._video_fps = fps if fps and 1.0 <= fps <= 120.0 else 30.0
-        self._cap = cap
-        self._last_frame_time = 0.0
-        return True
+    def update_config(self, config: SourceConfig) -> None:
+        old_path = (self.config.settings.get("path") or "").strip()
+        old_paused = bool(self.config.settings.get("paused", False))
+        super().update_config(config)
+        new_path = (config.settings.get("path") or "").strip()
+        new_paused = bool(config.settings.get("paused", False))
+        if new_path != old_path or new_paused != old_paused:
+            self._wake_event.set()
+
+    def _decode_loop(self) -> None:
+        cap: Optional[cv2.VideoCapture] = None
+        loaded_path = ""
+        video_fps = 30.0
+        anchor_time = 0.0
+        decoded_idx = 0
+
+        try:
+            while not self._stop_event.is_set():
+                path = (self.config.settings.get("path") or "").strip()
+                loop = bool(self.config.settings.get("loop", True))
+                speed = max(0.25, min(4.0, float(self.config.settings.get("speed", 1.0))))
+                paused = bool(self.config.settings.get("paused", False))
+
+                # Open or reopen file if path changed
+                if path != loaded_path:
+                    if cap is not None:
+                        cap.release()
+                        cap = None
+                    loaded_path = path
+                    decoded_idx = 0
+                    anchor_time = 0.0
+                    self._first_frame_event.clear()
+                    if not path or not os.path.isfile(path):
+                        with self._lock:
+                            self._latest_bgr = None
+                            self._error = "Select a video file in Properties"
+                        self._wake_event.wait(0.25)
+                        self._wake_event.clear()
+                        continue
+                    new_cap = cv2.VideoCapture(path)
+                    if not new_cap.isOpened():
+                        new_cap.release()
+                        with self._lock:
+                            self._latest_bgr = None
+                            self._error = "Could not open video file"
+                        self._wake_event.wait(0.5)
+                        self._wake_event.clear()
+                        continue
+                    fps = new_cap.get(cv2.CAP_PROP_FPS)
+                    video_fps = fps if fps and 1.0 <= fps <= 120.0 else 30.0
+                    cap = new_cap
+                    with self._lock:
+                        self._error = None
+
+                if cap is None:
+                    self._wake_event.wait(0.25)
+                    self._wake_event.clear()
+                    continue
+
+                # Auto-pause decoding when scene is off-screen (saves 100% CPU!)
+                now = time.perf_counter()
+                idle_offscreen = (now - self._last_access_time) > 0.6
+                if paused or (idle_offscreen and self._first_frame_event.is_set()):
+                    anchor_time = 0.0  # re-anchor cleanly on resume
+                    self._wake_event.wait(0.1)
+                    self._wake_event.clear()
+                    continue
+
+                eff_fps = max(1.0, video_fps * speed)
+                frame_interval = 1.0 / eff_fps
+
+                if anchor_time <= 0.0:
+                    anchor_time = now
+                    decoded_idx = 0
+                    frames_to_advance = 1
+                else:
+                    target_idx = int((now - anchor_time) * eff_fps) + 1
+                    frames_to_advance = target_idx - decoded_idx
+                    if frames_to_advance <= 0:
+                        # Sleep accurately until next frame is due
+                        next_due = anchor_time + decoded_idx * frame_interval
+                        wait_s = min(0.05, max(0.001, next_due - time.perf_counter()))
+                        self._stop_event.wait(wait_s)
+                        continue
+                    if frames_to_advance > 12:
+                        # Too far behind (e.g. system hitch) — re-anchor smoothly instead of stalling
+                        anchor_time = now
+                        decoded_idx = 0
+                        frames_to_advance = 1
+
+                # Skip intermediate frames via cheap grab() without full colorspace/resize if behind
+                ok = True
+                for _ in range(frames_to_advance - 1):
+                    if not cap.grab():
+                        ok = False
+                        break
+                    decoded_idx += 1
+
+                if ok:
+                    ok, bgr = cap.read()
+                else:
+                    bgr = None
+
+                if not ok or bgr is None:
+                    if loop:
+                        cap.set(cv2.CAP_PROP_POS_FRAMES, 0)
+                        anchor_time = time.perf_counter()
+                        decoded_idx = 0
+                        ok, bgr = cap.read()
+                        if not ok or bgr is None:
+                            self._stop_event.wait(0.05)
+                            continue
+                    else:
+                        self._stop_event.wait(0.1)
+                        continue
+
+                decoded_idx += 1
+                tw, th = self._target_size
+                if tw >= 2 and th >= 2 and (bgr.shape[1] != tw or bgr.shape[0] != th):
+                    bgr = cv2.resize(bgr, (tw, th), interpolation=cv2.INTER_LINEAR)
+
+                with self._lock:
+                    self._latest_bgr = bgr
+                    self._latest_size = (bgr.shape[1], bgr.shape[0])
+                    self._error = None
+                self._first_frame_event.set()
+        finally:
+            if cap is not None:
+                cap.release()
 
     def get_frame(self, target_w: int, target_h: int) -> Optional[np.ndarray]:
         w = max(2, int(target_w))
         h = max(2, int(target_h))
-        path = (self.config.settings.get("path") or "").strip()
-        loop = bool(self.config.settings.get("loop", True))
-        speed = max(0.25, min(4.0, float(self.config.settings.get("speed", 1.0))))
-        paused = bool(self.config.settings.get("paused", False))
-
-        if not self._ensure_open(path):
-            return _make_placeholder_card(w, h, "Media Source", "Select a video file in Properties")
-
         now = time.perf_counter()
-        frame_interval = 1.0 / (self._video_fps * speed)
-        if not paused and (self._last_frame is None or (now - self._last_frame_time) >= frame_interval):
-            assert self._cap is not None
-            ok, bgr = self._cap.read()
-            if not ok and loop:
-                self._cap.set(cv2.CAP_PROP_POS_FRAMES, 0)
-                ok, bgr = self._cap.read()
-            if ok and bgr is not None:
-                self._last_frame = cv2.cvtColor(bgr, cv2.COLOR_BGR2BGRA)
-                self._last_frame_time = now
+        was_idle = (now - self._last_access_time) > 0.5
+        self._last_access_time = now
+        self._target_size = (w, h)
+        if was_idle:
+            self._wake_event.set()
 
-        if self._last_frame is None:
-            return _make_placeholder_card(w, h, "Media Source", "Waiting for video frame...")
-        return _sharp_resize(self._last_frame, w, h)
+        # Brief wait only on the very first frame after opening a valid file
+        path = (self.config.settings.get("path") or "").strip()
+        if path and not self._first_frame_event.is_set() and os.path.isfile(path):
+            self._wake_event.set()
+            self._first_frame_event.wait(timeout=0.25)
+
+        with self._lock:
+            frame = self._latest_bgr
+            err = self._error
+
+        if frame is None:
+            msg = err or "Select a video file in Properties"
+            key = (w, h, msg)
+            if self._placeholder_key != key or self._placeholder_frame is None:
+                self._placeholder_key = key
+                self._placeholder_frame = _make_placeholder_card(w, h, "Media Source", msg)
+            return self._placeholder_frame
+
+        if frame.shape[1] != w or frame.shape[0] != h:
+            return cv2.resize(frame, (w, h), interpolation=cv2.INTER_LINEAR)
+        return frame
 
     def close(self) -> None:
         super().close()
-        if self._cap is not None:
-            self._cap.release()
-            self._cap = None
+        self._stop_event.set()
+        self._wake_event.set()
+        if self._thread.is_alive():
+            self._thread.join(timeout=0.8)
 
 
 class TestPatternSource(BaseSource):
