@@ -1,0 +1,28 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "pyobs-studio"
+version = "1.0.0"
+description = "Open-source Python broadcast studio (OBS-inspired) built with PyQt6, OpenCV, and FFmpeg"
+requires-python = ">=3.10"
+dependencies = [
+    "PyQt6>=6.6.0",
+    "opencv-python-headless>=4.9.0",
+    "numpy>=1.26.0",
+    "Pillow>=10.2.0",
+    "mss>=9.0.1",
+    "sounddevice>=0.4.6",
+    "psutil>=5.9.8",
+]
+
+[project.scripts]
+pyobs-studio = "pyobs.app:main"
+
+[tool.setuptools.packages.find]
+include = ["pyobs*"]
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+
