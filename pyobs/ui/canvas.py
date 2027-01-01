@@ -138,7 +138,8 @@ class BroadcastCanvasWidget(QWidget):
     def paintEvent(self, _event) -> None:
         painter = QPainter(self)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
-        painter.fillRect(self.rect(), QColor("#111319"))
+        painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
+        painter.fillRect(self.rect(), QColor("#0d1017"))
 
         vr = self._video_rect()
         # Subtle stage border
@@ -146,7 +147,15 @@ class BroadcastCanvasWidget(QWidget):
         if self._qimage is not None:
             painter.drawImage(vr, self._qimage)
 
-        painter.setPen(QPen(QColor("#2c3140"), 1))
+        if getattr(self, "show_grid", False):
+            painter.setPen(QPen(QColor(255, 255, 255, 38), 1, Qt.PenStyle.DashLine))
+            for frac in (1 / 3, 2 / 3):
+                gx = vr.left() + vr.width() * frac
+                gy = vr.top() + vr.height() * frac
+                painter.drawLine(QPointF(gx, vr.top()), QPointF(gx, vr.bottom()))
+                painter.drawLine(QPointF(vr.left(), gy), QPointF(vr.right(), gy))
+
+        painter.setPen(QPen(QColor("#2c3448"), 1))
         painter.drawRect(vr)
 
         # Selection box, handles, and snapping guides (interactive canvas only)

@@ -1,4 +1,4 @@
-"""Real-time stereo audio mixer with live capture, VU metering, and PCM streaming."""
+"""Real-time stereo audio mixer with Voice Changer, per-channel Audio DSP, Soundboard, and VU metering."""
 
 from __future__ import annotations
 
@@ -10,7 +10,10 @@ from typing import Callable, Dict, List, Optional, Tuple
 
 import numpy as np
 
-from pyobs.models import AudioChannelConfig
+from pyobs.core.audio_dsp import AudioDSPProcessor
+from pyobs.core.soundboard import SoundboardEngine
+from pyobs.core.voice_changer import VoiceChangerProcessor, synthesize_voice_preview_clip
+from pyobs.models import AudioChannelConfig, SoundPadConfig, VoiceChangerConfig
 
 try:
     import sounddevice as sd
@@ -37,8 +40,6 @@ class MeterReading:
 
 
 class _AudioChannelState:
-    """Runtime capture state and ring buffer for one audio channel."""
-
     def __init__(self, config: AudioChannelConfig, sample_rate: int, channels: int):
         self.config = config
         self.sample_rate = sample_rate
@@ -47,6 +48,8 @@ class _AudioChannelState:
         self._chunks: List[np.ndarray] = []
         self._stream = None
         self._phase: float = 0.0
+        self.dsp_proc = AudioDSPProcessor(sample_rate, channels)
+        self.voice_proc = VoiceChangerProcessor(sample_rate)
         self.meter = MeterReading()
         self._peak_hold_l: float = MIN_DB
         self._peak_hold_r: float = MIN_DB
@@ -64,12 +67,11 @@ class _AudioChannelState:
             return
 
         if sd is None:
-            self.status_message = "No audio backend (silent)"
+            self.status_message = "No audio backend"
             return
 
         try:
             dev_idx = self.config.device_index
-            # For desktop audio, try to find a loopback/monitor device if none chosen
             if dev_idx is None and self.config.channel_type == "desktop":
                 dev_idx = AudioMixer.find_loopback_device()
                 if dev_idx is None:
@@ -108,8 +110,7 @@ class _AudioChannelState:
             self.device_active = False
             self.status_message = "Device unavailable"
 
-    def read_block(self, num_frames: int) -> np.ndarray:
-        """Return (num_frames, channels) float32 block with volume & mute applied, updating meters."""
+    def read_block(self, num_frames: int, voice_cfg: Optional[VoiceChangerConfig] = None) -> np.ndarray:
         now = time.perf_counter()
         raw = np.zeros((num_frames, self.channels), dtype=np.float32)
 
@@ -117,7 +118,6 @@ class _AudioChannelState:
             freq = max(40.0, min(4000.0, float(self.config.frequency)))
             t = (np.arange(num_frames, dtype=np.float32) + self._phase) / float(self.sample_rate)
             self._phase = (self._phase + num_frames) % self.sample_rate
-            # Gentle broadcast -18 dBFS tone with subtle stereo shimmer
             wave_l = 0.14 * np.sin(2.0 * np.pi * freq * t)
             wave_r = 0.14 * np.sin(2.0 * np.pi * (freq * 1.003) * t + 0.4)
             raw[:, 0] = wave_l
@@ -135,12 +135,18 @@ class _AudioChannelState:
                         raw[: len(joined)] = joined
                         self._chunks = []
 
-        if self.config.muted or self.config.volume <= 0.001:
-            out = np.zeros_like(raw)
-        else:
-            out = raw * float(self.config.volume)
+        # Per-channel DSP (Sync offset, High-Pass, 3-Band EQ, Noise Gate, Compressor)
+        processed = self.dsp_proc.process(raw, self.config.dsp)
 
-        # Compute RMS and peak dB per channel
+        # Global Voice Changer on voice-enabled channels (e.g. Mic)
+        if voice_cfg is not None and voice_cfg.enabled and self.config.voice_fx_enabled:
+            processed = self.voice_proc.process(processed, voice_cfg)
+
+        if self.config.muted or self.config.volume <= 0.001:
+            out = np.zeros_like(processed)
+        else:
+            out = processed * float(self.config.volume)
+
         rms_l = float(np.sqrt(np.mean(out[:, 0] ** 2)))
         rms_r = float(np.sqrt(np.mean(out[:, 1] ** 2))) if self.channels > 1 else rms_l
         peak_l = float(np.max(np.abs(out[:, 0])))
@@ -151,7 +157,6 @@ class _AudioChannelState:
         pdb_l = linear_to_db(peak_l)
         pdb_r = linear_to_db(peak_r)
 
-        # Smooth falloff + 1.2s peak hold
         if pdb_l >= self._peak_hold_l or (now - self._peak_hold_time_l) > 1.2:
             self._peak_hold_l = pdb_l
             self._peak_hold_time_l = now
@@ -185,11 +190,19 @@ class _AudioChannelState:
 
 
 class AudioMixer:
-    """Mixes multiple stereo audio channels, exposes VU meters, and pushes PCM to FFmpeg outputs."""
+    """Mixes multiple stereo audio channels + Voice Changer + Soundboard + local monitor playback."""
 
-    def __init__(self, channels_cfg: List[AudioChannelConfig], sample_rate: int = 48000, num_channels: int = 2):
+    def __init__(
+        self,
+        channels_cfg: List[AudioChannelConfig],
+        sample_rate: int = 48000,
+        num_channels: int = 2,
+        voice_changer: Optional[VoiceChangerConfig] = None,
+    ):
         self.sample_rate = sample_rate
         self.num_channels = num_channels
+        self.voice_changer = voice_changer or VoiceChangerConfig()
+        self.soundboard = SoundboardEngine(sample_rate, num_channels)
         self._lock = threading.RLock()
         self._states: Dict[str, _AudioChannelState] = {}
         self._configs: List[AudioChannelConfig] = []
@@ -197,7 +210,12 @@ class AudioMixer:
         self._master_meter = MeterReading()
         self._running = False
         self._thread: Optional[threading.Thread] = None
-        self._block_frames = 1024  # ~21.3ms at 48kHz
+        self._block_frames = 1024
+
+        # Optional local monitor playback (for Soundboard + Voice Changer "Hear Myself")
+        self._monitor_lock = threading.Lock()
+        self._monitor_queue: List[np.ndarray] = []
+        self._out_stream = None
         self.sync_channels(channels_cfg)
 
     @staticmethod
@@ -228,6 +246,49 @@ class AudioMixer:
             if any(k in name for k in ("monitor", "loopback", "stereo mix", "what u hear", "blackhole")):
                 return int(dev["index"])
         return None
+
+    def _ensure_monitor_stream(self) -> None:
+        if sd is None or self._out_stream is not None:
+            return
+        try:
+            def _out_cb(outdata, frames, time_info, status):
+                outdata.fill(0)
+                with self._monitor_lock:
+                    if not self._monitor_queue:
+                        return
+                    joined = np.concatenate(self._monitor_queue, axis=0)
+                    take = min(frames, len(joined))
+                    outdata[:take] = joined[:take, : outdata.shape[1]]
+                    rem = joined[take:]
+                    self._monitor_queue = [rem] if len(rem) > 0 else []
+
+            self._out_stream = sd.OutputStream(
+                samplerate=self.sample_rate,
+                channels=self.num_channels,
+                dtype="float32",
+                blocksize=1024,
+                callback=_out_cb,
+            )
+            self._out_stream.start()
+        except Exception:
+            self._out_stream = None
+
+    def _push_monitor(self, block: np.ndarray) -> None:
+        if self._out_stream is None:
+            self._ensure_monitor_stream()
+        if self._out_stream is None:
+            return
+        with self._monitor_lock:
+            self._monitor_queue.append(block.copy())
+            if len(self._monitor_queue) > 12:
+                self._monitor_queue = self._monitor_queue[-6:]
+
+    def trigger_soundpad(self, pad: SoundPadConfig) -> bool:
+        return self.soundboard.trigger_pad(pad)
+
+    def preview_voice_preset(self, preset: str) -> None:
+        clip = synthesize_voice_preview_clip(preset, sample_rate=self.sample_rate, duration_sec=1.35)
+        self.soundboard.trigger_raw_pcm(clip, volume=0.9)
 
     def sync_channels(self, channels_cfg: List[AudioChannelConfig]) -> None:
         with self._lock:
@@ -274,16 +335,28 @@ class AudioMixer:
             return self._master_meter
 
     def mix_block(self, num_frames: Optional[int] = None) -> Tuple[np.ndarray, bytes]:
-        """Mix one block of stereo float32 audio and return (float32_array, s16le_bytes)."""
         n = num_frames or self._block_frames
         mix = np.zeros((n, self.num_channels), dtype=np.float32)
+        monitor_buf = np.zeros((n, self.num_channels), dtype=np.float32)
+        has_monitor = False
+
         with self._lock:
             for cfg in self._configs:
                 st = self._states.get(cfg.id)
                 if st is not None:
-                    mix += st.read_block(n)
+                    blk = st.read_block(n, self.voice_changer)
+                    mix += blk
+                    if cfg.monitoring or (self.voice_changer.hear_myself and cfg.voice_fx_enabled):
+                        monitor_buf += blk
+                        has_monitor = True
 
-            # Soft-clip limiter to prevent harsh digital distortion
+            # Mix soundboard clips into live stream + local preview
+            sfx = self.soundboard.read_mix(n)
+            if np.any(sfx):
+                mix += sfx
+                monitor_buf += sfx
+                has_monitor = True
+
             mix = np.tanh(mix)
             rms_l = float(np.sqrt(np.mean(mix[:, 0] ** 2)))
             rms_r = float(np.sqrt(np.mean(mix[:, 1] ** 2))) if self.num_channels > 1 else rms_l
@@ -297,6 +370,9 @@ class AudioMixer:
                 clipping=(peak_l >= 0.98 or peak_r >= 0.98),
             )
             callbacks = list(self._pcm_callbacks)
+
+        if has_monitor and self._running:
+            self._push_monitor(np.tanh(monitor_buf))
 
         pcm_i16 = np.clip(mix * 32767.0, -32768, 32767).astype("<i2")
         pcm_bytes = pcm_i16.tobytes()
@@ -319,6 +395,13 @@ class AudioMixer:
         self._running = False
         if self._thread is not None and self._thread.is_alive():
             self._thread.join(timeout=1.0)
+        if self._out_stream is not None:
+            try:
+                self._out_stream.stop()
+                self._out_stream.close()
+            except Exception:
+                pass
+            self._out_stream = None
         with self._lock:
             for st in self._states.values():
                 st.close()

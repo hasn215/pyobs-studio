@@ -1,0 +1,163 @@
+"""Instant Replay Buffer ('Clip Last N Seconds') using compact in-memory ring buffers."""
+
+from __future__ import annotations
+
+import os
+import threading
+import time
+from collections import deque
+from datetime import datetime
+from typing import Deque, Optional, Tuple
+
+import cv2
+import numpy as np
+
+from pyobs.core.audio import AudioMixer
+from pyobs.core.compositor import SceneCompositor
+from pyobs.core.output import FFmpegOutputPipeline
+from pyobs.models import AudioSettings, RecordingSettings, VideoSettings
+
+
+class ReplayBuffer:
+    """Rolling ring buffer of Program video (JPEG compressed) + stereo PCM audio."""
+
+    def __init__(self, compositor: SceneCompositor, mixer: AudioMixer, duration_sec: int = 30):
+        self.compositor = compositor
+        self.mixer = mixer
+        self.duration_sec = max(5, min(120, int(duration_sec)))
+        self._lock = threading.Lock()
+        self._video_buf: Deque[Tuple[float, bytes]] = deque()
+        self._audio_buf: Deque[Tuple[float, bytes]] = deque()
+        self._active = False
+        self._width = 1280
+        self._height = 720
+        self._fps = 30
+
+    def start(self, video: VideoSettings, duration_sec: Optional[int] = None) -> None:
+        if duration_sec is not None:
+            self.duration_sec = max(5, min(120, int(duration_sec)))
+        self._width = video.output_width
+        self._height = video.output_height
+        self._fps = video.fps
+        if self._active:
+            return
+        with self._lock:
+            self._video_buf.clear()
+            self._audio_buf.clear()
+        self._active = True
+        self.compositor.add_program_callback(self._on_video)
+        self.mixer.add_pcm_callback(self._on_audio)
+
+    def stop(self) -> None:
+        if not self._active:
+            return
+        self._active = False
+        self.compositor.remove_program_callback(self._on_video)
+        self.mixer.remove_pcm_callback(self._on_audio)
+        with self._lock:
+            self._video_buf.clear()
+            self._audio_buf.clear()
+
+    @property
+    def is_active(self) -> bool:
+        return self._active
+
+    @property
+    def buffered_seconds(self) -> float:
+        with self._lock:
+            if len(self._video_buf) < 2:
+                return 0.0
+            return max(0.0, self._video_buf[-1][0] - self._video_buf[0][0])
+
+    def _on_video(self, frame_bgr: np.ndarray, ts: float) -> None:
+        if not self._active:
+            return
+        # Compact JPEG encoding (~50KB per 1080p frame -> ~45MB for 30s @ 30fps)
+        ok, enc = cv2.imencode(".jpg", frame_bgr, [int(cv2.IMWRITE_JPEG_QUALITY), 88])
+        if not ok:
+            return
+        cutoff = ts - self.duration_sec
+        with self._lock:
+            self._video_buf.append((ts, enc.tobytes()))
+            while self._video_buf and self._video_buf[0][0] < cutoff:
+                self._video_buf.popleft()
+
+    def _on_audio(self, pcm_bytes: bytes) -> None:
+        if not self._active:
+            return
+        ts = time.perf_counter()
+        cutoff = ts - self.duration_sec
+        with self._lock:
+            self._audio_buf.append((ts, pcm_bytes))
+            while self._audio_buf and self._audio_buf[0][0] < cutoff:
+                self._audio_buf.popleft()
+
+    def save_replay(
+        self,
+        video: VideoSettings,
+        rec: RecordingSettings,
+        audio: AudioSettings,
+        explicit_path: Optional[str] = None,
+    ) -> str:
+        """Flush buffered frames + audio to an MP4 replay file via FFmpeg."""
+        with self._lock:
+            v_snap = list(self._video_buf)
+            a_snap = list(self._audio_buf)
+
+        if len(v_snap) < 2:
+            raise RuntimeError("Replay buffer has not captured enough frames yet. Wait a couple seconds and try again.")
+
+        if explicit_path:
+            out_path = explicit_path
+        else:
+            out_dir = rec.output_dir or os.path.join(os.path.expanduser("~"), "Videos", "PyOBS")
+            os.makedirs(out_dir, exist_ok=True)
+            stamp = datetime.now().strftime("replay_%Y-%m-%d_%H-%M-%S")
+            out_path = os.path.join(out_dir, f"{stamp}.mp4")
+
+        elapsed = max(0.25, v_snap[-1][0] - v_snap[0][0])
+        actual_fps = max(5, min(60, int(round(len(v_snap) / elapsed))))
+
+        first = cv2.imdecode(np.frombuffer(v_snap[0][1], dtype=np.uint8), cv2.IMREAD_COLOR)
+        if first is None:
+            raise RuntimeError("Failed to decode buffered replay frames.")
+        h, w = first.shape[:2]
+
+        pipe = FFmpegOutputPipeline(
+            mode="record",
+            target=out_path,
+            width=w,
+            height=h,
+            fps=actual_fps,
+            sample_rate=audio.sample_rate,
+            audio_channels=audio.channels,
+            video_codec=rec.video_codec,
+            preset="veryfast",
+            video_bitrate_kbps=rec.video_bitrate_kbps,
+            audio_bitrate_kbps=rec.audio_bitrate_kbps,
+            container="mp4",
+            crf=rec.crf,
+        )
+        pipe.start()
+
+        # Feed audio & video chunks concurrently so FFmpeg muxes cleanly without blocking
+        def _feed_audio():
+            if a_snap:
+                for _, pcm in a_snap:
+                    pipe.push_audio_pcm(pcm)
+            else:
+                # Generate matching silence if audio buffer empty
+                n_bytes = int(elapsed * audio.sample_rate * audio.channels * 2)
+                pipe.push_audio_pcm(bytes(n_bytes))
+
+        a_thr = threading.Thread(target=_feed_audio, daemon=True)
+        a_thr.start()
+
+        for _, jpg_bytes in v_snap:
+            frm = cv2.imdecode(np.frombuffer(jpg_bytes, dtype=np.uint8), cv2.IMREAD_COLOR)
+            if frm is not None:
+                pipe.push_video_frame(frm)
+
+        a_thr.join(timeout=5.0)
+        pipe.stop()
+        return out_path

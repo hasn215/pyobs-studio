@@ -170,29 +170,36 @@ class AudioChannelConfigDialog(QDialog):
 
 
 class _AudioStripWidget(QFrame):
-    """Single channel strip inside the Audio Mixer dock."""
+    """Single channel strip inside the Audio Mixer deck."""
 
     changed = pyqtSignal()
     edit_requested = pyqtSignal(str)
+    dsp_requested = pyqtSignal(str)
     remove_requested = pyqtSignal(str)
 
     def __init__(self, cfg: AudioChannelConfig, parent: Optional[QWidget] = None):
         super().__init__(parent)
         self.cfg = cfg
         self.setFrameShape(QFrame.Shape.NoFrame)
-        self.setStyleSheet("QFrame { background-color: #232632; border: 1px solid #303545; border-radius: 4px; }")
+        self.setStyleSheet("QFrame { background-color: #161b28; border: 1px solid #263046; border-radius: 8px; }")
 
         root = QVBoxLayout(self)
-        root.setContentsMargins(8, 6, 8, 6)
-        root.setSpacing(4)
+        root.setContentsMargins(8, 7, 8, 7)
+        root.setSpacing(5)
 
         top = QHBoxLayout()
-        top.setSpacing(6)
+        top.setSpacing(5)
         self.name_lbl = QLabel(cfg.name)
-        self.name_lbl.setStyleSheet("font-weight: 600; color: #e8ecf8; border: none; background: transparent;")
+        self.name_lbl.setStyleSheet("font-weight: 700; color: #e8ecf8; border: none; background: transparent;")
         self.db_lbl = QLabel(self._format_db(cfg.volume))
-        self.db_lbl.setStyleSheet("color: #9ba5bf; font-size: 11px; border: none; background: transparent;")
+        self.db_lbl.setStyleSheet("color: #8f9db8; font-size: 11px; border: none; background: transparent;")
         self.db_lbl.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+
+        self.dsp_btn = QPushButton("DSP")
+        self.dsp_btn.setObjectName("toolBtn")
+        self.dsp_btn.setFixedSize(36, 22)
+        self.dsp_btn.setToolTip("Noise Gate, Compressor, 3-Band EQ, Sync Delay, Voice FX routing")
+        self.dsp_btn.clicked.connect(lambda: self.dsp_requested.emit(self.cfg.id))
 
         self.gear_btn = QPushButton("⚙")
         self.gear_btn.setObjectName("toolBtn")
@@ -202,6 +209,7 @@ class _AudioStripWidget(QFrame):
 
         top.addWidget(self.name_lbl, 1)
         top.addWidget(self.db_lbl)
+        top.addWidget(self.dsp_btn)
         top.addWidget(self.gear_btn)
         root.addLayout(top)
 
@@ -328,12 +336,23 @@ class AudioMixerWidget(QWidget):
             strip = _AudioStripWidget(cfg)
             strip.changed.connect(self.channels_changed.emit)
             strip.edit_requested.connect(self._edit_channel)
+            strip.dsp_requested.connect(self._open_dsp)
             strip.remove_requested.connect(self._remove_channel)
             self._strips[cfg.id] = strip
             self._container_layout.addWidget(strip)
 
         self._container_layout.addStretch(1)
         self.mixer.sync_channels(self.channels)
+
+    def _open_dsp(self, channel_id: str) -> None:
+        from pyobs.ui.panels import AudioDSPDialog
+
+        cfg = next((c for c in self.channels if c.id == channel_id), None)
+        if cfg is None:
+            return
+        dlg = AudioDSPDialog(cfg, parent=self)
+        dlg.exec()
+        self.channels_changed.emit()
 
     def refresh_meters(self) -> None:
         for cfg in self.channels:

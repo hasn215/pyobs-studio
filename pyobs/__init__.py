@@ -1,4 +1,4 @@
-"""PyOBS Studio — A custom OBS-inspired broadcast and recording studio."""
+"""PyOBS Studio v2.0 — Custom Creator Broadcast & Voice Studio."""
 
-__version__ = "1.0.0"
-__app_name__ = "PyOBS Studio"
+__version__ = "2.0.0"
+__app_name__ = "Studio One"

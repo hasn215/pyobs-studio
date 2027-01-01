@@ -1,4 +1,4 @@
-"""OBS-style dialogs: Add Source, Source Properties, Filters (Chroma Key etc.), and Settings."""
+"""Studio dialogs: Add Source, Source Properties, Effect Filters, and Settings (Multi-RTMP, Quality Modes, Hotkeys)."""
 
 from __future__ import annotations
 
@@ -36,23 +36,27 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 
-from pyobs.core.compositor import SceneCompositor
 from pyobs.core.filters import apply_filters
-from pyobs.core.sources import ScreenCaptureSource, WebcamSource, create_source_backend
+from pyobs.core.sources import ScreenCaptureSource, create_source_backend
 from pyobs.models import (
+    QUALITY_MODE_PRESETS,
     FilterConfig,
     FilterType,
     SourceConfig,
     SourceType,
+    StreamDestination,
     StudioProject,
 )
 
 SOURCE_CATALOG: List[Tuple[SourceType, str, str]] = [
-    (SourceType.SCREEN, "Display Capture (Screen)", "Capture a desktop monitor in real time"),
+    (SourceType.SCREEN, "Display Capture (Sharp 60Hz Screen)", "Razor-sharp desktop monitor capture with text enhancement"),
     (SourceType.WEBCAM, "Video Capture Device (Webcam)", "Capture from a connected camera"),
     (SourceType.IMAGE, "Image", "PNG, JPG, WEBP overlay or background with alpha"),
-    (SourceType.TEXT, "Text (Broadcast Overlay)", "Styled lower-thirds, titles, and banners"),
-    (SourceType.COLOR, "Color Source", "Solid color or vertical gradient backdrop"),
+    (SourceType.TEXT, "Text Overlay", "Styled lower-thirds, titles, and banners"),
+    (SourceType.TIMER, "Countdown Timer / Clock / Stopwatch", "Live stream countdown, wall clock, or speedrun timer"),
+    (SourceType.TICKER, "Animated Scrolling Ticker", "Smooth broadcast news & social banner with LIVE badge"),
+    (SourceType.SLIDESHOW, "Image Slideshow", "Auto-cycling folder of sponsor or BRB slides"),
+    (SourceType.COLOR, "Color / Gradient Backdrop", "Solid color or vertical gradient backdrop"),
     (SourceType.MEDIA, "Media Source (Video)", "Play local MP4 / MOV / MKV / WEBM video files"),
     (SourceType.TEST_PATTERN, "Broadcast Test Feed", "SMPTE bars, Studio Cam, or Green Screen test"),
 ]
@@ -67,8 +71,6 @@ STREAM_SERVICES: Dict[str, str] = {
 
 
 class ColorPickerButton(QPushButton):
-    """Compact hex color swatch button that opens QColorDialog."""
-
     def __init__(self, initial_hex: str, on_change: Callable[[str], None], parent: Optional[QWidget] = None):
         super().__init__(parent)
         self._hex = initial_hex or "#ffffff"
@@ -84,7 +86,7 @@ class ColorPickerButton(QPushButton):
         fg = "#111111" if lum > 150 else "#ffffff"
         self.setStyleSheet(
             f"QPushButton {{ background-color: {self._hex}; color: {fg}; "
-            f"border: 1px solid #555c70; font-weight: 600; padding: 3px 10px; }}"
+            f"border: 1px solid #555c70; font-weight: 700; padding: 3px 10px; border-radius: 6px; }}"
         )
 
     def _pick(self) -> None:
@@ -99,15 +101,14 @@ class ColorPickerButton(QPushButton):
 
 
 class AddSourceDialog(QDialog):
-    """Dialog for picking a new source type and name."""
-
     def __init__(self, parent: Optional[QWidget] = None):
         super().__init__(parent)
-        self.setWindowTitle("Add Source")
-        self.setMinimumWidth(420)
+        self.setWindowTitle("Add Layer / Source")
+        self.setMinimumWidth(480)
+        self.resize(500, 420)
 
         layout = QVBoxLayout(self)
-        layout.addWidget(QLabel("Select a source type to add to the active scene:"))
+        layout.addWidget(QLabel("Choose a layer to add to the active scene:"))
 
         self.list_widget = QListWidget()
         for stype, title, desc in SOURCE_CATALOG:
@@ -117,11 +118,11 @@ class AddSourceDialog(QDialog):
         self.list_widget.setCurrentRow(0)
         self.list_widget.currentRowChanged.connect(self._sync_default_name)
         self.list_widget.itemDoubleClicked.connect(lambda _: self.accept())
-        layout.addWidget(self.list_widget)
+        layout.addWidget(self.list_widget, 1)
 
         form = QFormLayout()
         self.name_edit = QLineEdit("Display Capture")
-        form.addRow("Source Name:", self.name_edit)
+        form.addRow("Layer Name:", self.name_edit)
         layout.addLayout(form)
 
         buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
@@ -146,31 +147,25 @@ class AddSourceDialog(QDialog):
 
 
 class SourcePropertiesDialog(QDialog):
-    """Live properties & transform editor for any SourceConfig."""
-
     def __init__(self, source: SourceConfig, parent: Optional[QWidget] = None):
         super().__init__(parent)
         self.source = source
         self._snapshot = copy.deepcopy(source.to_dict())
-        self.setWindowTitle(f"Properties for '{source.name}'")
-        self.setMinimumWidth(480)
+        self.setWindowTitle(f"Layer Properties — {source.name}")
+        self.setMinimumWidth(500)
 
         root = QVBoxLayout(self)
-
-        # General name row
         top_form = QFormLayout()
         self.name_edit = QLineEdit(source.name)
         self.name_edit.textChanged.connect(lambda t: setattr(self.source, "name", t.strip() or self.source.name))
-        top_form.addRow("Source Name:", self.name_edit)
+        top_form.addRow("Layer Name:", self.name_edit)
         root.addLayout(top_form)
 
-        # Source-specific group
-        spec_box = QGroupBox("Source Settings")
+        spec_box = QGroupBox("Layer Settings")
         spec_form = QFormLayout(spec_box)
         self._build_type_fields(spec_form)
         root.addWidget(spec_box)
 
-        # Transform group
         tf_box = QGroupBox("Transform & Blending")
         tf_form = QFormLayout(tf_box)
 
@@ -243,12 +238,16 @@ class SourcePropertiesDialog(QDialog):
             else:
                 for idx in (1, 0, 2):
                     combo.addItem(f"Monitor {idx}", idx)
-            cur = int(s.get("monitor_index", 1))
-            i = combo.findData(cur)
+            i = combo.findData(int(s.get("monitor_index", 1)))
             if i >= 0:
                 combo.setCurrentIndex(i)
             combo.currentIndexChanged.connect(lambda _: self._set_setting("monitor_index", int(combo.currentData())))
             form.addRow("Display:", combo)
+
+            sharp_cb = QCheckBox("Enhance desktop text sharpness when scaling")
+            sharp_cb.setChecked(bool(s.get("sharpen_text", True)))
+            sharp_cb.toggled.connect(lambda v: self._set_setting("sharpen_text", v))
+            form.addRow("", sharp_cb)
 
         elif st == SourceType.WEBCAM.value:
             dev_spin = QSpinBox()
@@ -257,22 +256,19 @@ class SourcePropertiesDialog(QDialog):
             dev_spin.valueChanged.connect(lambda v: self._set_setting("device_index", v))
 
             res_combo = QComboBox()
-            presets = [(1920, 1080), (1280, 720), (854, 480), (640, 480)]
-            for w, h in presets:
+            for w, h in ((1920, 1080), (1280, 720), (854, 480), (640, 480)):
                 res_combo.addItem(f"{w}x{h}", (w, h))
-            cur_res = (int(s.get("width", 1280)), int(s.get("height", 720)))
-            idx = res_combo.findData(cur_res)
+            idx = res_combo.findData((int(s.get("width", 1920)), int(s.get("height", 1080))))
             if idx >= 0:
                 res_combo.setCurrentIndex(idx)
-
-            def _on_res(_):
-                w, h = res_combo.currentData()
-                self._set_setting("width", w)
-                self._set_setting("height", h)
-
-            res_combo.currentIndexChanged.connect(_on_res)
+            res_combo.currentIndexChanged.connect(
+                lambda _: (
+                    self._set_setting("width", res_combo.currentData()[0]),
+                    self._set_setting("height", res_combo.currentData()[1]),
+                )
+            )
             form.addRow("Camera Index:", dev_spin)
-            form.addRow("Capture Resolution:", res_combo)
+            form.addRow("Resolution:", res_combo)
 
         elif st == SourceType.IMAGE.value:
             path_row = QHBoxLayout()
@@ -281,9 +277,7 @@ class SourcePropertiesDialog(QDialog):
             browse = QPushButton("Browse...")
 
             def _browse():
-                fn, _ = QFileDialog.getOpenFileName(
-                    self, "Select Image", "", "Images (*.png *.jpg *.jpeg *.webp *.bmp *.gif)"
-                )
+                fn, _ = QFileDialog.getOpenFileName(self, "Select Image", "", "Images (*.png *.jpg *.jpeg *.webp *.bmp *.gif)")
                 if fn:
                     path_edit.setText(fn)
 
@@ -299,13 +293,13 @@ class SourcePropertiesDialog(QDialog):
 
         elif st == SourceType.TEXT.value:
             txt = QPlainTextEdit(str(s.get("text", "LIVE")))
-            txt.setFixedHeight(78)
+            txt.setFixedHeight(74)
             txt.textChanged.connect(lambda: self._set_setting("text", txt.toPlainText()))
             form.addRow("Text:", txt)
 
             fsize = QSpinBox()
             fsize.setRange(10, 220)
-            fsize.setValue(int(s.get("font_size", 48)))
+            fsize.setValue(int(s.get("font_size", 52)))
             fsize.valueChanged.connect(lambda v: self._set_setting("font_size", v))
             form.addRow("Font Size:", fsize)
 
@@ -318,42 +312,94 @@ class SourcePropertiesDialog(QDialog):
             align.currentIndexChanged.connect(lambda _: self._set_setting("align", align.currentData()))
             form.addRow("Alignment:", align)
 
-            bold_cb = QCheckBox("Bold typography")
-            bold_cb.setChecked(bool(s.get("bold", True)))
-            bold_cb.toggled.connect(lambda v: self._set_setting("bold", v))
-            form.addRow("", bold_cb)
-
             fg_btn = ColorPickerButton(str(s.get("color", "#ffffff")), lambda c: self._set_setting("color", c))
             bg_btn = ColorPickerButton(str(s.get("bg_color", "#000000")), lambda c: self._set_setting("bg_color", c))
-            out_btn = ColorPickerButton(str(s.get("outline_color", "#000000")), lambda c: self._set_setting("outline_color", c))
             form.addRow("Text Color:", fg_btn)
-            form.addRow("Background Color:", bg_btn)
+            form.addRow("Background:", bg_btn)
 
             bg_op = QSlider(Qt.Orientation.Horizontal)
             bg_op.setRange(0, 100)
             bg_op.setValue(int(round(float(s.get("bg_opacity", 0.45)) * 100)))
             bg_op.valueChanged.connect(lambda v: self._set_setting("bg_opacity", v / 100.0))
-            form.addRow("Background Opacity:", bg_op)
+            form.addRow("BG Opacity:", bg_op)
 
-            form.addRow("Outline Color:", out_btn)
-            out_w = QSpinBox()
-            out_w.setRange(0, 12)
-            out_w.setValue(int(s.get("outline_width", 2)))
-            out_w.valueChanged.connect(lambda v: self._set_setting("outline_width", v))
-            form.addRow("Outline Width:", out_w)
+        elif st == SourceType.TIMER.value:
+            mode_c = QComboBox()
+            mode_c.addItem("Countdown Timer", "countdown")
+            mode_c.addItem("Live Clock (HH:MM:SS)", "clock")
+            mode_c.addItem("Stopwatch", "stopwatch")
+            idx = mode_c.findData(str(s.get("mode", "countdown")))
+            if idx >= 0:
+                mode_c.setCurrentIndex(idx)
+            mode_c.currentIndexChanged.connect(lambda _: self._set_setting("mode", mode_c.currentData()))
+            form.addRow("Timer Mode:", mode_c)
+
+            dur = QSpinBox()
+            dur.setRange(5, 7200)
+            dur.setSuffix(" sec")
+            dur.setValue(int(s.get("duration_sec", 300)))
+            dur.valueChanged.connect(lambda v: self._set_setting("duration_sec", v))
+            form.addRow("Countdown Duration:", dur)
+
+            pre = QLineEdit(str(s.get("prefix", "STARTING IN ")))
+            pre.textChanged.connect(lambda t: self._set_setting("prefix", t))
+            form.addRow("Prefix Label:", pre)
+
+            done_e = QLineEdit(str(s.get("done_text", "WE ARE LIVE!")))
+            done_e.textChanged.connect(lambda t: self._set_setting("done_text", t))
+            form.addRow("Finished Text:", done_e)
+
+            acc_btn = ColorPickerButton(str(s.get("accent_color", "#5b8cff")), lambda c: self._set_setting("accent_color", c))
+            form.addRow("Accent Border:", acc_btn)
+
+        elif st == SourceType.TICKER.value:
+            txt = QLineEdit(str(s.get("text", "WELCOME TO THE STREAM")))
+            txt.textChanged.connect(lambda t: self._set_setting("text", t))
+            form.addRow("Ticker Text:", txt)
+
+            badge = QLineEdit(str(s.get("badge_text", "LIVE")))
+            badge.textChanged.connect(lambda t: self._set_setting("badge_text", t))
+            form.addRow("Left Badge:", badge)
+
+            spd = QSpinBox()
+            spd.setRange(20, 400)
+            spd.setSuffix(" px/s")
+            spd.setValue(int(s.get("speed", 110)))
+            spd.valueChanged.connect(lambda v: self._set_setting("speed", float(v)))
+            form.addRow("Scroll Speed:", spd)
+
+            acc = ColorPickerButton(str(s.get("accent_color", "#38bdf8")), lambda c: self._set_setting("accent_color", c))
+            bg = ColorPickerButton(str(s.get("bg_color", "#1a2542")), lambda c: self._set_setting("bg_color", c))
+            form.addRow("Accent Color:", acc)
+            form.addRow("Bar Background:", bg)
+
+        elif st == SourceType.SLIDESHOW.value:
+            dir_row = QHBoxLayout()
+            dir_edit = QLineEdit(str(s.get("folder", "")))
+            dir_edit.textChanged.connect(lambda t: self._set_setting("folder", t))
+            browse = QPushButton("Browse...")
+
+            def _pick():
+                d = QFileDialog.getExistingDirectory(self, "Select Slideshow Folder", dir_edit.text())
+                if d:
+                    dir_edit.setText(d)
+
+            browse.clicked.connect(_pick)
+            dir_row.addWidget(dir_edit, 1)
+            dir_row.addWidget(browse)
+            form.addRow("Images Folder:", dir_row)
+
+            iv = self._dbl(1.0, 120.0, float(s.get("interval_sec", 5.0)), lambda v: self._set_setting("interval_sec", v))
+            iv.setSuffix(" sec")
+            form.addRow("Slide Interval:", iv)
 
         elif st == SourceType.COLOR.value:
-            c1 = ColorPickerButton(str(s.get("color", "#1d2b44")), lambda c: self._set_setting("color", c))
+            c1 = ColorPickerButton(str(s.get("color", "#111626")), lambda c: self._set_setting("color", c))
             grad_cb = QCheckBox("Enable vertical gradient")
-            grad_cb.setChecked(bool(s.get("gradient", False)))
-            c2 = ColorPickerButton(str(s.get("color2", "#0e1525")), lambda c: self._set_setting("color2", c))
+            grad_cb.setChecked(bool(s.get("gradient", True)))
+            c2 = ColorPickerButton(str(s.get("color2", "#1d2a45")), lambda c: self._set_setting("color2", c))
             c2.setEnabled(grad_cb.isChecked())
-
-            def _on_grad(v: bool):
-                self._set_setting("gradient", v)
-                c2.setEnabled(v)
-
-            grad_cb.toggled.connect(_on_grad)
+            grad_cb.toggled.connect(lambda v: (self._set_setting("gradient", v), c2.setEnabled(v)))
             form.addRow("Primary Color:", c1)
             form.addRow("", grad_cb)
             form.addRow("Secondary Color:", c2)
@@ -365,9 +411,7 @@ class SourcePropertiesDialog(QDialog):
             browse = QPushButton("Browse...")
 
             def _browse():
-                fn, _ = QFileDialog.getOpenFileName(
-                    self, "Select Video File", "", "Videos (*.mp4 *.mkv *.mov *.avi *.webm *.flv)"
-                )
+                fn, _ = QFileDialog.getOpenFileName(self, "Select Video File", "", "Videos (*.mp4 *.mkv *.mov *.avi *.webm *.flv)")
                 if fn:
                     path_edit.setText(fn)
 
@@ -384,7 +428,7 @@ class SourcePropertiesDialog(QDialog):
             spd = self._dbl(0.25, 4.0, float(s.get("speed", 1.0)), lambda v: self._set_setting("speed", v))
             spd.setSingleStep(0.25)
             spd.setSuffix("x")
-            form.addRow("Playback Speed:", spd)
+            form.addRow("Speed:", spd)
 
         elif st == SourceType.TEST_PATTERN.value:
             mode_combo = QComboBox()
@@ -397,7 +441,7 @@ class SourcePropertiesDialog(QDialog):
             mode_combo.currentIndexChanged.connect(lambda _: self._set_setting("mode", mode_combo.currentData()))
             form.addRow("Pattern Mode:", mode_combo)
 
-            lbl_edit = QLineEdit(str(s.get("label", "PYOBS STUDIO")))
+            lbl_edit = QLineEdit(str(s.get("label", "STUDIO FEED")))
             lbl_edit.textChanged.connect(lambda t: self._set_setting("label", t))
             form.addRow("Overlay Label:", lbl_edit)
 
@@ -420,26 +464,24 @@ class SourcePropertiesDialog(QDialog):
 
 
 class FiltersDialog(QDialog):
-    """OBS-style Effect Filters manager with live filtered preview (including Chroma Key)."""
+    """Effect Filters manager with live checkerboard preview (Chroma Key, Shape Mask, BG Blur, Face Track, etc.)."""
 
     def __init__(self, source: SourceConfig, parent: Optional[QWidget] = None):
         super().__init__(parent)
         self.source = source
-        self.setWindowTitle(f"Filters for '{source.name}'")
-        self.resize(780, 520)
+        self.setWindowTitle(f"Effect Filters — {source.name}")
+        self.resize(800, 540)
 
-        # Dedicated preview backend so user sees Chroma Key alpha checkerboard live
         self._preview_backend = create_source_backend(source)
         self._checker = self._make_checkerboard(420, 236)
 
         root = QVBoxLayout(self)
         splitter = QSplitter(Qt.Orientation.Horizontal)
 
-        # Left pane: filter list + toolbar
         left = QWidget()
         left_lay = QVBoxLayout(left)
         left_lay.setContentsMargins(0, 0, 4, 0)
-        left_lay.addWidget(QLabel("Effect Filters (applied top to bottom):"))
+        left_lay.addWidget(QLabel("Active Effects (applied top to bottom):"))
 
         self.filter_list = QListWidget()
         self.filter_list.currentRowChanged.connect(self._on_select_filter)
@@ -448,7 +490,7 @@ class FiltersDialog(QDialog):
 
         btn_row = QHBoxLayout()
         btn_row.setSpacing(4)
-        add_btn = QPushButton("+ Add")
+        add_btn = QPushButton("+ Add Effect")
         add_btn.setObjectName("toolBtn")
         add_btn.clicked.connect(self._show_add_menu)
         rem_btn = QPushButton("−")
@@ -460,15 +502,12 @@ class FiltersDialog(QDialog):
         dn_btn = QPushButton("▼")
         dn_btn.setObjectName("toolBtn")
         dn_btn.clicked.connect(lambda: self._move_filter(1))
-        btn_row.addWidget(add_btn)
-        btn_row.addWidget(rem_btn)
-        btn_row.addWidget(up_btn)
-        btn_row.addWidget(dn_btn)
+        for b in (add_btn, rem_btn, up_btn, dn_btn):
+            btn_row.addWidget(b)
         btn_row.addStretch(1)
         left_lay.addLayout(btn_row)
         splitter.addWidget(left)
 
-        # Right pane: live preview + parameter editor
         right = QWidget()
         right_lay = QVBoxLayout(right)
         right_lay.setContentsMargins(6, 0, 0, 0)
@@ -476,15 +515,14 @@ class FiltersDialog(QDialog):
         self.preview_lbl = QLabel()
         self.preview_lbl.setFixedSize(420, 236)
         self.preview_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.preview_lbl.setStyleSheet("background-color: #111319; border: 1px solid #353b4d;")
+        self.preview_lbl.setStyleSheet("background-color: #0d1017; border: 1px solid #2b354f; border-radius: 8px;")
         right_lay.addWidget(self.preview_lbl, alignment=Qt.AlignmentFlag.AlignHCenter)
 
-        self.params_box = QGroupBox("Filter Parameters")
+        self.params_box = QGroupBox("Effect Parameters")
         self.params_layout = QFormLayout(self.params_box)
         right_lay.addWidget(self.params_box, 1)
         splitter.addWidget(right)
-        splitter.setSizes([260, 500])
-
+        splitter.setSizes([270, 510])
         root.addWidget(splitter, 1)
 
         close_box = QDialogButtonBox(QDialogButtonBox.StandardButton.Close)
@@ -501,8 +539,8 @@ class FiltersDialog(QDialog):
         yy, xx = np.indices((h, w))
         board = ((xx // cell) + (yy // cell)) % 2
         img = np.empty((h, w, 3), dtype=np.uint8)
-        img[board == 0] = (54, 58, 70)
-        img[board == 1] = (34, 37, 46)
+        img[board == 0] = (50, 56, 70)
+        img[board == 1] = (30, 34, 44)
         return img
 
     def _refresh_preview(self) -> None:
@@ -512,13 +550,11 @@ class FiltersDialog(QDialog):
             return
         filtered = apply_filters(frame, self.source.filters)
         if filtered.shape[1] != w or filtered.shape[0] != h:
-            filtered = cv2.resize(filtered, (w, h), interpolation=cv2.INTER_LINEAR)
+            filtered = cv2.resize(filtered, (w, h), interpolation=cv2.INTER_AREA)
 
-        # Alpha-composite over transparency checkerboard so Chroma Key is crystal clear
         alpha = (filtered[:, :, 3:4].astype(np.float32)) / 255.0
         comp_bgr = filtered[:, :, :3].astype(np.float32) * alpha + self._checker.astype(np.float32) * (1.0 - alpha)
-        rgb = cv2.cvtColor(np.clip(comp_bgr, 0, 255).astype(np.uint8), cv2.COLOR_BGR2RGB)
-        rgb = np.ascontiguousarray(rgb)
+        rgb = np.ascontiguousarray(cv2.cvtColor(np.clip(comp_bgr, 0, 255).astype(np.uint8), cv2.COLOR_BGR2RGB))
         qimg = QImage(rgb.data, w, h, w * 3, QImage.Format.Format_RGB888)
         self.preview_lbl.setPixmap(QPixmap.fromImage(qimg))
 
@@ -536,7 +572,7 @@ class FiltersDialog(QDialog):
             self.filter_list.setCurrentRow(row)
             self._build_params_ui(self.source.filters[row])
         else:
-            self._clear_params_ui("Click '+ Add' to attach Chroma Key, Color Correction, Blur, etc.")
+            self._clear_params_ui("Click '+ Add Effect' for Chroma Key, Shape Mask, BG Blur, Face Track, Color...")
 
     def _on_item_checked(self, item: QListWidgetItem) -> None:
         row = self.filter_list.row(item)
@@ -547,26 +583,26 @@ class FiltersDialog(QDialog):
         if 0 <= row < len(self.source.filters):
             self._build_params_ui(self.source.filters[row])
         else:
-            self._clear_params_ui("Select a filter to edit its parameters.")
+            self._clear_params_ui("Select an effect to tune parameters.")
 
     def _show_add_menu(self) -> None:
         menu = QMenu(self)
         choices = [
             (FilterType.CHROMA_KEY, "Chroma Key (Green / Blue Screen)"),
+            (FilterType.SHAPE_MASK, "Shape Mask & Border (Circle / Rounded / Hex)"),
+            (FilterType.BG_BLUR, "Background Blur (No Green Screen)"),
+            (FilterType.FACE_TRACK, "Auto-Frame Face Tracking"),
             (FilterType.COLOR_CORRECTION, "Color Correction"),
+            (FilterType.SHARPEN, "Sharpen (Crisp Text / Video)"),
             (FilterType.BLUR, "Gaussian Blur"),
-            (FilterType.SHARPEN, "Sharpen"),
             (FilterType.CROP, "Crop / Pad"),
             (FilterType.FLIP, "Flip / Mirror"),
             (FilterType.VIGNETTE, "Vignette"),
         ]
-        actions = {}
-        for ftype, label in choices:
-            actions[menu.addAction(label)] = ftype
+        actions = {menu.addAction(label): ftype for ftype, label in choices}
         chosen = menu.exec(self.cursor().pos())
         if chosen in actions:
-            flt = FilterConfig.create_default(actions[chosen])
-            self.source.filters.append(flt)
+            self.source.filters.append(FilterConfig.create_default(actions[chosen]))
             self._rebuild_list(len(self.source.filters) - 1)
 
     def _remove_filter(self) -> None:
@@ -579,10 +615,7 @@ class FiltersDialog(QDialog):
         row = self.filter_list.currentRow()
         nxt = row + delta
         if 0 <= row < len(self.source.filters) and 0 <= nxt < len(self.source.filters):
-            self.source.filters[row], self.source.filters[nxt] = (
-                self.source.filters[nxt],
-                self.source.filters[row],
-            )
+            self.source.filters[row], self.source.filters[nxt] = self.source.filters[nxt], self.source.filters[row]
             self._rebuild_list(nxt)
 
     def _clear_params_ui(self, placeholder: str = "") -> None:
@@ -590,19 +623,11 @@ class FiltersDialog(QDialog):
             self.params_layout.removeRow(0)
         if placeholder:
             lbl = QLabel(placeholder)
+            lbl.setWordWrap(True)
             lbl.setStyleSheet("color: #8c95ad;")
             self.params_layout.addRow(lbl)
 
-    def _add_slider(
-        self,
-        label: str,
-        flt: FilterConfig,
-        key: str,
-        min_val: float,
-        max_val: float,
-        scale: float = 1.0,
-        suffix: str = "",
-    ) -> None:
+    def _add_slider(self, label: str, flt: FilterConfig, key: str, min_val: float, max_val: float, scale: float = 1.0, suffix: str = "") -> None:
         row = QHBoxLayout()
         slider = QSlider(Qt.Orientation.Horizontal)
         slider.setRange(int(round(min_val * scale)), int(round(max_val * scale)))
@@ -628,25 +653,39 @@ class FiltersDialog(QDialog):
 
         if ft == FilterType.CHROMA_KEY.value:
             color_row = QHBoxLayout()
-            picker = ColorPickerButton(
-                str(flt.params.get("key_color", "#00ff00")),
-                lambda c: flt.params.__setitem__("key_color", c),
-            )
+            picker = ColorPickerButton(str(flt.params.get("key_color", "#00ff00")), lambda c: flt.params.__setitem__("key_color", c))
             color_row.addWidget(picker)
             for label, hx in (("Green", "#00ff00"), ("Blue", "#0000ff"), ("Magenta", "#ff00ff")):
                 b = QPushButton(label)
                 b.setObjectName("toolBtn")
-
-                def _set(hex_c=hx):
-                    flt.params["key_color"] = hex_c
-                    picker.set_hex(hex_c)
-
-                b.clicked.connect(_set)
+                b.clicked.connect(lambda _c, hex_c=hx: (flt.params.__setitem__("key_color", hex_c), picker.set_hex(hex_c)))
                 color_row.addWidget(b)
             self.params_layout.addRow("Key Color:", color_row)
             self._add_slider("Similarity:", flt, "similarity", 1, 100, 1)
             self._add_slider("Smoothness:", flt, "smoothness", 0, 100, 1)
             self._add_slider("Spill Reduction:", flt, "spill_reduction", 0, 100, 1)
+
+        elif ft == FilterType.SHAPE_MASK.value:
+            sh = QComboBox()
+            for lbl, key in (("Rounded Rectangle", "rounded"), ("Circle", "circle"), ("Hexagon", "hexagon"), ("Diamond", "diamond")):
+                sh.addItem(lbl, key)
+            idx = sh.findData(str(flt.params.get("shape", "rounded")))
+            if idx >= 0:
+                sh.setCurrentIndex(idx)
+            sh.currentIndexChanged.connect(lambda _: flt.params.__setitem__("shape", sh.currentData()))
+            self.params_layout.addRow("Frame Shape:", sh)
+            self._add_slider("Corner Radius:", flt, "corner_radius", 6, 160, 1, " px")
+            self._add_slider("Border Width:", flt, "border_width", 0, 20, 1, " px")
+            bcol = ColorPickerButton(str(flt.params.get("border_color", "#5b8cff")), lambda c: flt.params.__setitem__("border_color", c))
+            self.params_layout.addRow("Border Color:", bcol)
+
+        elif ft == FilterType.BG_BLUR.value:
+            self._add_slider("Blur Strength:", flt, "blur_strength", 5, 55, 1, " px")
+            self._add_slider("Focus Area:", flt, "focus_radius", 0.30, 0.95, 100)
+
+        elif ft == FilterType.FACE_TRACK.value:
+            self._add_slider("Auto-Zoom:", flt, "zoom", 1.10, 2.00, 100, "x")
+            self._add_slider("Tracking Speed:", flt, "smoothing", 0.05, 0.50, 100)
 
         elif ft == FilterType.COLOR_CORRECTION.value:
             self._add_slider("Brightness:", flt, "brightness", -1.0, 1.0, 100)
@@ -696,13 +735,14 @@ class FiltersDialog(QDialog):
 
 
 class SettingsDialog(QDialog):
-    """Tabbed OBS-style Studio Settings dialog (Stream, Output, Video, Audio, Hotkeys)."""
+    """Tabbed Settings dialog: Stream (Multi-RTMP), Output & Compressor, Video Quality, Audio, Hotkeys."""
 
     def __init__(self, project: StudioProject, parent: Optional[QWidget] = None):
         super().__init__(parent)
         self.project = project
-        self.setWindowTitle("PyOBS Studio Settings")
-        self.resize(620, 480)
+        self._extra_dests = [StreamDestination.from_dict(d.to_dict()) for d in project.stream.extra_destinations]
+        self.setWindowTitle("Studio Settings")
+        self.resize(670, 540)
 
         root = QVBoxLayout(self)
         self.tabs = QTabWidget()
@@ -721,7 +761,8 @@ class SettingsDialog(QDialog):
 
     def _build_stream_tab(self) -> None:
         tab = QWidget()
-        form = QFormLayout(tab)
+        lay = QVBoxLayout(tab)
+        form = QFormLayout()
         st = self.project.stream
 
         self.stream_service = QComboBox()
@@ -739,7 +780,7 @@ class SettingsDialog(QDialog):
         key_row = QHBoxLayout()
         self.stream_key = QLineEdit(st.stream_key)
         self.stream_key.setEchoMode(QLineEdit.EchoMode.Password)
-        self.stream_key.setPlaceholderText("Paste your Twitch / YouTube / RTMP stream key")
+        self.stream_key.setPlaceholderText("Paste your primary stream key")
         show_btn = QPushButton("Show")
         show_btn.setCheckable(True)
         show_btn.toggled.connect(
@@ -752,7 +793,7 @@ class SettingsDialog(QDialog):
         key_row.addWidget(show_btn)
 
         self.stream_vbr = QSpinBox()
-        self.stream_vbr.setRange(500, 30000)
+        self.stream_vbr.setRange(1000, 30000)
         self.stream_vbr.setSingleStep(500)
         self.stream_vbr.setSuffix(" kbps")
         self.stream_vbr.setValue(st.video_bitrate_kbps)
@@ -774,14 +815,83 @@ class SettingsDialog(QDialog):
         self.stream_keyint.setSuffix(" sec")
         self.stream_keyint.setValue(st.keyframe_interval_sec)
 
-        form.addRow("Service:", self.stream_service)
+        self.stream_archive_cb = QCheckBox("Auto-save local recording while streaming (so you can compress for Discord after)")
+        self.stream_archive_cb.setChecked(st.auto_archive_stream)
+
+        form.addRow("Primary Service:", self.stream_service)
         form.addRow("Server URL:", self.stream_url)
         form.addRow("Stream Key:", key_row)
         form.addRow("Video Bitrate:", self.stream_vbr)
         form.addRow("Audio Bitrate:", self.stream_abr)
         form.addRow("Encoder Preset:", self.stream_preset)
         form.addRow("Keyframe Interval:", self.stream_keyint)
-        self.tabs.addTab(tab, "Stream")
+        form.addRow("", self.stream_archive_cb)
+        lay.addLayout(form)
+
+        # Multi-RTMP extra destinations
+        multi_box = QGroupBox("Multi-RTMP Restreaming (Stream to YouTube + Twitch + Kick simultaneously)")
+        m_lay = QVBoxLayout(multi_box)
+        self.extra_list = QListWidget()
+        self.extra_list.setMaximumHeight(110)
+        m_lay.addWidget(self.extra_list)
+
+        m_btns = QHBoxLayout()
+        add_dest = QPushButton("+ Add Extra Stream Target")
+        add_dest.clicked.connect(self._add_extra_dest)
+        rem_dest = QPushButton("Remove Selected")
+        rem_dest.clicked.connect(self._remove_extra_dest)
+        m_btns.addWidget(add_dest)
+        m_btns.addWidget(rem_dest)
+        m_btns.addStretch(1)
+        m_lay.addLayout(m_btns)
+        lay.addWidget(multi_box)
+        self._refresh_extra_dests()
+        self.tabs.addTab(tab, "Stream & Multi-RTMP")
+
+    def _refresh_extra_dests(self) -> None:
+        self.extra_list.clear()
+        for d in self._extra_dests:
+            item = QListWidgetItem(f"{d.service} — {d.server_url}")
+            item.setFlags(item.flags() | Qt.ItemFlag.ItemIsUserCheckable)
+            item.setCheckState(Qt.CheckState.Checked if d.enabled else Qt.CheckState.Unchecked)
+            self.extra_list.addItem(item)
+
+    def _add_extra_dest(self) -> None:
+        dlg = QDialog(self)
+        dlg.setWindowTitle("Add Extra RTMP Destination")
+        fl = QFormLayout(dlg)
+        svc = QComboBox()
+        for name in STREAM_SERVICES:
+            svc.addItem(name)
+        url = QLineEdit(STREAM_SERVICES["YouTube - RTMPS"])
+        svc.setCurrentText("YouTube - RTMPS")
+        svc.currentTextChanged.connect(lambda s: url.setText(STREAM_SERVICES.get(s, url.text())))
+        key = QLineEdit()
+        key.setEchoMode(QLineEdit.EchoMode.Password)
+        fl.addRow("Service:", svc)
+        fl.addRow("Server URL:", url)
+        fl.addRow("Stream Key:", key)
+        btns = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
+        btns.accepted.connect(dlg.accept)
+        btns.rejected.connect(dlg.reject)
+        fl.addRow(btns)
+        if dlg.exec() == QDialog.DialogCode.Accepted and url.text().strip():
+            self._extra_dests.append(
+                StreamDestination(
+                    name=svc.currentText(),
+                    service=svc.currentText(),
+                    server_url=url.text().strip(),
+                    stream_key=key.text().strip(),
+                    enabled=True,
+                )
+            )
+            self._refresh_extra_dests()
+
+    def _remove_extra_dest(self) -> None:
+        row = self.extra_list.currentRow()
+        if 0 <= row < len(self._extra_dests):
+            self._extra_dests.pop(row)
+            self._refresh_extra_dests()
 
     def _build_output_tab(self) -> None:
         tab = QWidget()
@@ -818,9 +928,14 @@ class SettingsDialog(QDialog):
             self.rec_preset.addItem(p)
         self.rec_preset.setCurrentText(rec.preset)
 
+        self.rec_crf = QSpinBox()
+        self.rec_crf.setRange(12, 30)
+        self.rec_crf.setValue(rec.crf)
+        self.rec_crf.setToolTip("Lower = sharper quality (14-18 is razor-sharp for desktop capture)")
+
         self.rec_vbr = QSpinBox()
-        self.rec_vbr.setRange(1000, 50000)
-        self.rec_vbr.setSingleStep(500)
+        self.rec_vbr.setRange(2000, 60000)
+        self.rec_vbr.setSingleStep(1000)
         self.rec_vbr.setSuffix(" kbps")
         self.rec_vbr.setValue(rec.video_bitrate_kbps)
 
@@ -831,29 +946,46 @@ class SettingsDialog(QDialog):
         if ai >= 0:
             self.rec_abr.setCurrentIndex(ai)
 
+        self.rec_replay = QSpinBox()
+        self.rec_replay.setRange(5, 120)
+        self.rec_replay.setSuffix(" seconds")
+        self.rec_replay.setValue(rec.replay_buffer_seconds)
+
+        self.rec_prompt_compress = QCheckBox("After recording/stream ends, ask to Compress for Discord or Keep Normal")
+        self.rec_prompt_compress.setChecked(rec.prompt_compress_on_finish)
+
         self.rec_pattern = QLineEdit(rec.filename_pattern)
 
         form.addRow("Recording Path:", dir_row)
-        form.addRow("Recording Format:", self.rec_format)
+        form.addRow("Format:", self.rec_format)
         form.addRow("Video Encoder:", self.rec_codec)
         form.addRow("Encoder Preset:", self.rec_preset)
-        form.addRow("Video Bitrate:", self.rec_vbr)
+        form.addRow("Quality (CRF, lower=sharper):", self.rec_crf)
+        form.addRow("Max Video Bitrate:", self.rec_vbr)
         form.addRow("Audio Bitrate:", self.rec_abr)
+        form.addRow("Replay Buffer Length:", self.rec_replay)
         form.addRow("Filename Pattern:", self.rec_pattern)
-        self.tabs.addTab(tab, "Output (Recording)")
+        form.addRow("", self.rec_prompt_compress)
+        self.tabs.addTab(tab, "Recording & Compressor")
 
     def _build_video_tab(self) -> None:
         tab = QWidget()
         form = QFormLayout(tab)
         v = self.project.video
 
-        res_list = [(2560, 1440), (1920, 1080), (1280, 720), (854, 480), (640, 360)]
+        self.quality_combo = QComboBox()
+        for qkey, info in QUALITY_MODE_PRESETS.items():
+            self.quality_combo.addItem(info["label"], qkey)
+        qi = self.quality_combo.findData(v.quality_mode)
+        if qi >= 0:
+            self.quality_combo.setCurrentIndex(qi)
+
+        res_list = [(2560, 1440), (1920, 1080), (1280, 720), (1080, 1920), (720, 1280), (854, 480)]
         self.canvas_res = QComboBox()
         self.output_res = QComboBox()
         for w, h in res_list:
             self.canvas_res.addItem(f"{w}x{h}", (w, h))
             self.output_res.addItem(f"{w}x{h}", (w, h))
-
         ci = self.canvas_res.findData((v.canvas_width, v.canvas_height))
         if ci >= 0:
             self.canvas_res.setCurrentIndex(ci)
@@ -868,10 +1000,28 @@ class SettingsDialog(QDialog):
         if fi >= 0:
             self.fps_combo.setCurrentIndex(fi)
 
-        form.addRow("Base (Canvas) Resolution:", self.canvas_res)
-        form.addRow("Output (Scaled) Resolution:", self.output_res)
-        form.addRow("Common FPS Values:", self.fps_combo)
-        self.tabs.addTab(tab, "Video")
+        def _sync_preset():
+            preset = QUALITY_MODE_PRESETS.get(str(self.quality_combo.currentData()))
+            if not preset:
+                return
+            ci2 = self.canvas_res.findData((preset["canvas_width"], preset["canvas_height"]))
+            if ci2 >= 0:
+                self.canvas_res.setCurrentIndex(ci2)
+                self.output_res.setCurrentIndex(ci2)
+            fi2 = self.fps_combo.findData(preset["fps"])
+            if fi2 >= 0:
+                self.fps_combo.setCurrentIndex(fi2)
+            self.rec_vbr.setValue(preset["rec_bitrate_kbps"])
+            self.rec_crf.setValue(preset["crf"])
+            self.rec_preset.setCurrentText(preset["preset"])
+
+        self.quality_combo.currentIndexChanged.connect(_sync_preset)
+
+        form.addRow("Quality Mode Preset:", self.quality_combo)
+        form.addRow("Base Canvas Resolution:", self.canvas_res)
+        form.addRow("Output Resolution:", self.output_res)
+        form.addRow("Frame Rate (FPS):", self.fps_combo)
+        self.tabs.addTab(tab, "Video & Quality")
 
     def _build_audio_tab(self) -> None:
         tab = QWidget()
@@ -892,9 +1042,14 @@ class SettingsDialog(QDialog):
         if ci >= 0:
             self.ch_combo.setCurrentIndex(ci)
 
+        self.remote_port_spin = QSpinBox()
+        self.remote_port_spin.setRange(1024, 65535)
+        self.remote_port_spin.setValue(self.project.remote_port)
+
         form.addRow("Sample Rate:", self.sr_combo)
         form.addRow("Channels:", self.ch_combo)
-        self.tabs.addTab(tab, "Audio")
+        form.addRow("Phone Web Remote Port:", self.remote_port_spin)
+        self.tabs.addTab(tab, "Audio & Remote")
 
     def _build_hotkeys_tab(self) -> None:
         tab = QWidget()
@@ -906,11 +1061,17 @@ class SettingsDialog(QDialog):
         self.hk_studio = QKeySequenceEdit(QKeySequence(hk.toggle_studio_mode))
         self.hk_trans = QKeySequenceEdit(QKeySequence(hk.trigger_transition))
         self.hk_mute = QKeySequenceEdit(QKeySequence(hk.mute_all))
+        self.hk_replay = QKeySequenceEdit(QKeySequence(hk.save_replay))
+        self.hk_snap = QKeySequenceEdit(QKeySequence(hk.take_snapshot))
+        self.hk_voice = QKeySequenceEdit(QKeySequence(hk.toggle_voice_changer))
 
         form.addRow("Start / Stop Recording:", self.hk_rec)
         form.addRow("Start / Stop Streaming:", self.hk_stream)
+        form.addRow("Save Instant Replay:", self.hk_replay)
+        form.addRow("Take Snapshot (PNG):", self.hk_snap)
+        form.addRow("Toggle Voice Changer:", self.hk_voice)
         form.addRow("Toggle Studio Mode:", self.hk_studio)
-        form.addRow("Studio Mode Transition:", self.hk_trans)
+        form.addRow("Trigger Transition:", self.hk_trans)
         form.addRow("Mute / Unmute All Audio:", self.hk_mute)
         self.tabs.addTab(tab, "Hotkeys")
 
@@ -923,17 +1084,27 @@ class SettingsDialog(QDialog):
         st.audio_bitrate_kbps = int(self.stream_abr.currentData())
         st.preset = self.stream_preset.currentText()
         st.keyframe_interval_sec = self.stream_keyint.value()
+        st.auto_archive_stream = self.stream_archive_cb.isChecked()
+        for i, d in enumerate(self._extra_dests):
+            item = self.extra_list.item(i)
+            if item is not None:
+                d.enabled = item.checkState() == Qt.CheckState.Checked
+        st.extra_destinations = self._extra_dests
 
         rec = self.project.recording
         rec.output_dir = self.rec_dir.text().strip()
         rec.container = str(self.rec_format.currentData())
         rec.video_codec = self.rec_codec.currentText()
         rec.preset = self.rec_preset.currentText()
+        rec.crf = self.rec_crf.value()
         rec.video_bitrate_kbps = self.rec_vbr.value()
         rec.audio_bitrate_kbps = int(self.rec_abr.currentData())
+        rec.replay_buffer_seconds = self.rec_replay.value()
+        rec.prompt_compress_on_finish = self.rec_prompt_compress.isChecked()
         rec.filename_pattern = self.rec_pattern.text().strip() or "recording_%Y-%m-%d_%H-%M-%S"
 
         v = self.project.video
+        v.quality_mode = str(self.quality_combo.currentData())
         v.canvas_width, v.canvas_height = self.canvas_res.currentData()
         v.output_width, v.output_height = self.output_res.currentData()
         v.fps = int(self.fps_combo.currentData())
@@ -941,6 +1112,7 @@ class SettingsDialog(QDialog):
         a = self.project.audio
         a.sample_rate = int(self.sr_combo.currentData())
         a.channels = int(self.ch_combo.currentData())
+        self.project.remote_port = self.remote_port_spin.value()
 
         hk = self.project.hotkeys
         hk.toggle_recording = self.hk_rec.keySequence().toString()
@@ -948,5 +1120,8 @@ class SettingsDialog(QDialog):
         hk.toggle_studio_mode = self.hk_studio.keySequence().toString()
         hk.trigger_transition = self.hk_trans.keySequence().toString()
         hk.mute_all = self.hk_mute.keySequence().toString()
+        hk.save_replay = self.hk_replay.keySequence().toString()
+        hk.take_snapshot = self.hk_snap.keySequence().toString()
+        hk.toggle_voice_changer = self.hk_voice.keySequence().toString()
 
         self.accept()

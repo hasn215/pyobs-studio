@@ -1,4 +1,4 @@
-"""Core configuration and scene data models for PyOBS Studio."""
+"""Core configuration and scene data models for PyOBS Studio v2.0."""
 
 from __future__ import annotations
 
@@ -16,6 +16,9 @@ class SourceType(str, Enum):
     COLOR = "color"
     MEDIA = "media"
     TEST_PATTERN = "test_pattern"
+    TIMER = "timer"
+    TICKER = "ticker"
+    SLIDESHOW = "slideshow"
 
 
 class FilterType(str, Enum):
@@ -26,6 +29,9 @@ class FilterType(str, Enum):
     CROP = "crop"
     FLIP = "flip"
     VIGNETTE = "vignette"
+    SHAPE_MASK = "shape_mask"
+    BG_BLUR = "bg_blur"
+    FACE_TRACK = "face_track"
 
 
 class TransitionType(str, Enum):
@@ -39,6 +45,83 @@ class TransitionType(str, Enum):
     WIPE_RIGHT = "wipe_right"
     DIP_TO_BLACK = "dip_to_black"
     ZOOM = "zoom"
+
+
+class QualityMode(str, Enum):
+    LOSSLESS = "lossless"
+    ULTRA_1080P60 = "ultra_1080p60"
+    STUDIO_1080P30 = "studio_1080p30"
+    BALANCED_720P60 = "balanced_720p60"
+    PERFORMANCE_720P30 = "performance_720p30"
+
+
+QUALITY_MODE_PRESETS: Dict[str, Dict[str, Any]] = {
+    QualityMode.LOSSLESS.value: {
+        "label": "Lossless Master (1080p60)",
+        "canvas_width": 1920,
+        "canvas_height": 1080,
+        "output_width": 1920,
+        "output_height": 1080,
+        "fps": 60,
+        "rec_bitrate_kbps": 28000,
+        "stream_bitrate_kbps": 8000,
+        "preset": "fast",
+        "crf": 14,
+        "sharp_scale": True,
+    },
+    QualityMode.ULTRA_1080P60.value: {
+        "label": "Ultra Crisp (1080p60)",
+        "canvas_width": 1920,
+        "canvas_height": 1080,
+        "output_width": 1920,
+        "output_height": 1080,
+        "fps": 60,
+        "rec_bitrate_kbps": 16000,
+        "stream_bitrate_kbps": 6500,
+        "preset": "veryfast",
+        "crf": 17,
+        "sharp_scale": True,
+    },
+    QualityMode.STUDIO_1080P30.value: {
+        "label": "Studio Sharp (1080p30)",
+        "canvas_width": 1920,
+        "canvas_height": 1080,
+        "output_width": 1920,
+        "output_height": 1080,
+        "fps": 30,
+        "rec_bitrate_kbps": 12000,
+        "stream_bitrate_kbps": 5000,
+        "preset": "veryfast",
+        "crf": 18,
+        "sharp_scale": True,
+    },
+    QualityMode.BALANCED_720P60.value: {
+        "label": "Balanced (720p60)",
+        "canvas_width": 1280,
+        "canvas_height": 720,
+        "output_width": 1280,
+        "output_height": 720,
+        "fps": 60,
+        "rec_bitrate_kbps": 7500,
+        "stream_bitrate_kbps": 4500,
+        "preset": "veryfast",
+        "crf": 20,
+        "sharp_scale": True,
+    },
+    QualityMode.PERFORMANCE_720P30.value: {
+        "label": "Low CPU (720p30)",
+        "canvas_width": 1280,
+        "canvas_height": 720,
+        "output_width": 1280,
+        "output_height": 720,
+        "fps": 30,
+        "rec_bitrate_kbps": 4500,
+        "stream_bitrate_kbps": 3000,
+        "preset": "ultrafast",
+        "crf": 23,
+        "sharp_scale": False,
+    },
+}
 
 
 def _new_id() -> str:
@@ -58,36 +141,36 @@ class FilterConfig:
         defaults: Dict[FilterType, Dict[str, Any]] = {
             FilterType.CHROMA_KEY: {
                 "key_color": "#00ff00",
-                "similarity": 40,       # 1..100
-                "smoothness": 12,       # 0..100
-                "spill_reduction": 35,  # 0..100
+                "similarity": 40,
+                "smoothness": 12,
+                "spill_reduction": 35,
             },
             FilterType.COLOR_CORRECTION: {
-                "brightness": 0.0,      # -1.0..1.0
-                "contrast": 1.0,        # 0.0..3.0
-                "saturation": 1.0,      # 0.0..3.0
-                "gamma": 1.0,           # 0.2..3.0
-                "hue_shift": 0,         # -180..180
-                "opacity": 1.0,         # 0.0..1.0
+                "brightness": 0.0,
+                "contrast": 1.0,
+                "saturation": 1.0,
+                "gamma": 1.0,
+                "hue_shift": 0,
+                "opacity": 1.0,
             },
-            FilterType.BLUR: {
-                "strength": 9,          # odd kernel 1..51
+            FilterType.BLUR: {"strength": 9},
+            FilterType.SHARPEN: {"amount": 0.8},
+            FilterType.CROP: {"left": 0, "right": 0, "top": 0, "bottom": 0},
+            FilterType.FLIP: {"horizontal": True, "vertical": False},
+            FilterType.VIGNETTE: {"strength": 0.45},
+            FilterType.SHAPE_MASK: {
+                "shape": "rounded",     # circle | rounded | hexagon | diamond
+                "corner_radius": 36,
+                "border_width": 5,
+                "border_color": "#5b8cff",
             },
-            FilterType.SHARPEN: {
-                "amount": 1.0,          # 0.0..3.0
+            FilterType.BG_BLUR: {
+                "blur_strength": 25,    # odd 5..55
+                "focus_radius": 0.62,   # 0.3..0.95
             },
-            FilterType.CROP: {
-                "left": 0,
-                "right": 0,
-                "top": 0,
-                "bottom": 0,
-            },
-            FilterType.FLIP: {
-                "horizontal": True,
-                "vertical": False,
-            },
-            FilterType.VIGNETTE: {
-                "strength": 0.45,       # 0.0..1.0
+            FilterType.FACE_TRACK: {
+                "zoom": 1.35,           # 1.1..2.0
+                "smoothing": 0.14,      # 0.05..0.5
             },
         }
         labels = {
@@ -98,6 +181,9 @@ class FilterConfig:
             FilterType.CROP: "Crop / Pad",
             FilterType.FLIP: "Flip / Mirror",
             FilterType.VIGNETTE: "Vignette",
+            FilterType.SHAPE_MASK: "Shape Mask & Border",
+            FilterType.BG_BLUR: "Background Blur (No Green Screen)",
+            FilterType.FACE_TRACK: "Auto-Frame Face Tracking",
         }
         return cls(
             name=name or labels.get(filter_type, filter_type.value),
@@ -129,8 +215,8 @@ class SourceConfig:
     locked: bool = False
     x: float = 0.0
     y: float = 0.0
-    width: float = 1280.0
-    height: float = 720.0
+    width: float = 1920.0
+    height: float = 1080.0
     rotation: float = 0.0
     opacity: float = 1.0
     settings: Dict[str, Any] = field(default_factory=dict)
@@ -139,15 +225,15 @@ class SourceConfig:
     @classmethod
     def default_settings(cls, source_type: SourceType) -> Dict[str, Any]:
         if source_type == SourceType.SCREEN:
-            return {"monitor_index": 1, "capture_cursor": True}
+            return {"monitor_index": 1, "capture_cursor": True, "sharpen_text": True}
         if source_type == SourceType.WEBCAM:
-            return {"device_index": 0, "width": 1280, "height": 720, "fps": 30}
+            return {"device_index": 0, "width": 1920, "height": 1080, "fps": 30}
         if source_type == SourceType.IMAGE:
             return {"path": "", "keep_aspect": True}
         if source_type == SourceType.TEXT:
             return {
                 "text": "LIVE BROADCAST",
-                "font_size": 52,
+                "font_size": 58,
                 "color": "#ffffff",
                 "bg_color": "#000000",
                 "bg_opacity": 0.45,
@@ -155,14 +241,44 @@ class SourceConfig:
                 "outline_width": 2,
                 "align": "center",
                 "bold": True,
-                "padding": 18,
+                "padding": 22,
             }
         if source_type == SourceType.COLOR:
-            return {"color": "#1d2b44", "gradient": False, "color2": "#0e1525"}
+            return {"color": "#111626", "gradient": True, "color2": "#1d2a45"}
         if source_type == SourceType.MEDIA:
             return {"path": "", "loop": True, "speed": 1.0, "paused": False}
         if source_type == SourceType.TEST_PATTERN:
-            return {"mode": "smpte", "show_clock": True, "label": "PYOBS STUDIO"}
+            return {"mode": "smpte", "show_clock": True, "label": "STUDIO FEED"}
+        if source_type == SourceType.TIMER:
+            return {
+                "mode": "countdown",    # countdown | clock | stopwatch
+                "duration_sec": 300,
+                "running": True,
+                "prefix": "STARTING IN ",
+                "done_text": "WE ARE LIVE!",
+                "font_size": 68,
+                "color": "#ffffff",
+                "bg_color": "#162038",
+                "bg_opacity": 0.78,
+                "accent_color": "#5b8cff",
+            }
+        if source_type == SourceType.TICKER:
+            return {
+                "text": "WELCOME TO THE STREAM   •   FOLLOW & SUBSCRIBE   •   POWERED BY CUSTOM STUDIO",
+                "speed": 110.0,
+                "font_size": 30,
+                "color": "#ffffff",
+                "bg_color": "#1b2848",
+                "bg_opacity": 0.90,
+                "accent_color": "#00d4ff",
+                "badge_text": "LIVE",
+            }
+        if source_type == SourceType.SLIDESHOW:
+            return {
+                "folder": "",
+                "interval_sec": 5.0,
+                "keep_aspect": True,
+            }
         return {}
 
     def to_dict(self) -> Dict[str, Any]:
@@ -192,8 +308,8 @@ class SourceConfig:
             locked=bool(data.get("locked", False)),
             x=float(data.get("x", 0.0)),
             y=float(data.get("y", 0.0)),
-            width=float(data.get("width", 1280.0)),
-            height=float(data.get("height", 720.0)),
+            width=float(data.get("width", 1920.0)),
+            height=float(data.get("height", 1080.0)),
             rotation=float(data.get("rotation", 0.0)),
             opacity=float(data.get("opacity", 1.0)),
             settings=dict(data.get("settings", {})),
@@ -224,30 +340,151 @@ class SceneConfig:
 
 
 @dataclass
-class AudioChannelConfig:
-    id: str = field(default_factory=_new_id)
-    name: str = "Mic / Aux"
-    channel_type: str = "microphone"  # microphone | desktop | test_tone
-    device_index: Optional[int] = None
-    volume: float = 0.85              # 0.0..1.5 (1.0 = 0 dB)
-    muted: bool = False
-    monitoring: bool = False
-    frequency: float = 440.0          # for test_tone
+class AudioDSPConfig:
+    """Per-channel pro audio DSP settings."""
+
+    noise_gate_enabled: bool = False
+    noise_gate_db: float = -42.0        # -60..-10 dB
+    compressor_enabled: bool = False
+    compressor_threshold_db: float = -18.0
+    compressor_ratio: float = 4.0       # 1.5..12.0
+    high_pass_enabled: bool = False
+    high_pass_hz: float = 85.0
+    eq_low_db: float = 0.0              # -12..+12 dB
+    eq_mid_db: float = 0.0              # -12..+12 dB
+    eq_high_db: float = 0.0             # -12..+12 dB
+    sync_offset_ms: int = 0             # 0..1000 ms
 
     def to_dict(self) -> Dict[str, Any]:
         return asdict(self)
 
     @classmethod
+    def from_dict(cls, data: Dict[str, Any]) -> "AudioDSPConfig":
+        return cls(
+            noise_gate_enabled=bool(data.get("noise_gate_enabled", False)),
+            noise_gate_db=float(data.get("noise_gate_db", -42.0)),
+            compressor_enabled=bool(data.get("compressor_enabled", False)),
+            compressor_threshold_db=float(data.get("compressor_threshold_db", -18.0)),
+            compressor_ratio=float(data.get("compressor_ratio", 4.0)),
+            high_pass_enabled=bool(data.get("high_pass_enabled", False)),
+            high_pass_hz=float(data.get("high_pass_hz", 85.0)),
+            eq_low_db=float(data.get("eq_low_db", 0.0)),
+            eq_mid_db=float(data.get("eq_mid_db", 0.0)),
+            eq_high_db=float(data.get("eq_high_db", 0.0)),
+            sync_offset_ms=int(data.get("sync_offset_ms", 0)),
+        )
+
+
+@dataclass
+class VoiceChangerConfig:
+    """Real-time voice changer settings with ready-to-use voice presets."""
+
+    enabled: bool = False
+    preset: str = "normal"              # normal | deep_titan | chipmunk | robot | radio | megaphone | demon | alien | cave | retro_8bit | telephone | studio_host
+    pitch_semitones: float = 0.0        # -12..+12 manual trim
+    mix: float = 1.0                    # 0.0..1.0 dry/wet
+    hear_myself: bool = False           # live audio monitor playback
+
+    def to_dict(self) -> Dict[str, Any]:
+        return asdict(self)
+
+    @classmethod
+    def from_dict(cls, data: Dict[str, Any]) -> "VoiceChangerConfig":
+        return cls(
+            enabled=bool(data.get("enabled", False)),
+            preset=str(data.get("preset", "normal")),
+            pitch_semitones=float(data.get("pitch_semitones", 0.0)),
+            mix=float(data.get("mix", 1.0)),
+            hear_myself=bool(data.get("hear_myself", False)),
+        )
+
+
+@dataclass
+class AudioChannelConfig:
+    id: str = field(default_factory=_new_id)
+    name: str = "Mic / Aux"
+    channel_type: str = "microphone"    # microphone | desktop | test_tone
+    device_index: Optional[int] = None
+    volume: float = 0.85
+    muted: bool = False
+    monitoring: bool = False
+    frequency: float = 440.0
+    voice_fx_enabled: bool = True       # applies global Voice Changer when True (typically Mic)
+    dsp: AudioDSPConfig = field(default_factory=AudioDSPConfig)
+
+    def to_dict(self) -> Dict[str, Any]:
+        d = asdict(self)
+        d["dsp"] = self.dsp.to_dict()
+        return d
+
+    @classmethod
     def from_dict(cls, data: Dict[str, Any]) -> "AudioChannelConfig":
+        ch_type = data.get("channel_type", "microphone")
         return cls(
             id=data.get("id", _new_id()),
             name=data.get("name", "Audio"),
-            channel_type=data.get("channel_type", "microphone"),
+            channel_type=ch_type,
             device_index=data.get("device_index"),
             volume=float(data.get("volume", 0.85)),
             muted=bool(data.get("muted", False)),
             monitoring=bool(data.get("monitoring", False)),
             frequency=float(data.get("frequency", 440.0)),
+            voice_fx_enabled=bool(data.get("voice_fx_enabled", ch_type == "microphone")),
+            dsp=AudioDSPConfig.from_dict(data.get("dsp", {})),
+        )
+
+
+@dataclass
+class SoundPadConfig:
+    id: str = field(default_factory=_new_id)
+    name: str = "Airhorn"
+    builtin_sfx: str = "airhorn"        # built-in synth key or "" for custom file
+    file_path: str = ""
+    color: str = "#e04f5f"
+    volume: float = 0.85
+
+    def to_dict(self) -> Dict[str, Any]:
+        return asdict(self)
+
+    @classmethod
+    def from_dict(cls, data: Dict[str, Any]) -> "SoundPadConfig":
+        return cls(
+            id=data.get("id", _new_id()),
+            name=data.get("name", "SFX"),
+            builtin_sfx=data.get("builtin_sfx", ""),
+            file_path=data.get("file_path", ""),
+            color=data.get("color", "#4c7ef3"),
+            volume=float(data.get("volume", 0.85)),
+        )
+
+
+@dataclass
+class StreamDestination:
+    id: str = field(default_factory=_new_id)
+    name: str = "Primary Stream"
+    service: str = "Twitch"
+    server_url: str = "rtmp://live.twitch.tv/app"
+    stream_key: str = ""
+    enabled: bool = True
+
+    def full_rtmp_url(self) -> str:
+        base = self.server_url.rstrip("/")
+        if self.stream_key:
+            return f"{base}/{self.stream_key}"
+        return base
+
+    def to_dict(self) -> Dict[str, Any]:
+        return asdict(self)
+
+    @classmethod
+    def from_dict(cls, data: Dict[str, Any]) -> "StreamDestination":
+        return cls(
+            id=data.get("id", _new_id()),
+            name=data.get("name", "Stream Target"),
+            service=data.get("service", "Custom RTMP"),
+            server_url=data.get("server_url", "rtmp://live.twitch.tv/app"),
+            stream_key=data.get("stream_key", ""),
+            enabled=bool(data.get("enabled", True)),
         )
 
 
@@ -269,11 +506,13 @@ class TransitionConfig:
 
 @dataclass
 class VideoSettings:
-    canvas_width: int = 1280
-    canvas_height: int = 720
-    output_width: int = 1280
-    output_height: int = 720
+    canvas_width: int = 1920
+    canvas_height: int = 1080
+    output_width: int = 1920
+    output_height: int = 1080
     fps: int = 30
+    quality_mode: str = QualityMode.STUDIO_1080P30.value
+    vertical_mode: bool = False
 
     def to_dict(self) -> Dict[str, Any]:
         return asdict(self)
@@ -281,23 +520,28 @@ class VideoSettings:
     @classmethod
     def from_dict(cls, data: Dict[str, Any]) -> "VideoSettings":
         return cls(
-            canvas_width=int(data.get("canvas_width", 1280)),
-            canvas_height=int(data.get("canvas_height", 720)),
-            output_width=int(data.get("output_width", 1280)),
-            output_height=int(data.get("output_height", 720)),
+            canvas_width=int(data.get("canvas_width", 1920)),
+            canvas_height=int(data.get("canvas_height", 1080)),
+            output_width=int(data.get("output_width", 1920)),
+            output_height=int(data.get("output_height", 1080)),
             fps=int(data.get("fps", 30)),
+            quality_mode=str(data.get("quality_mode", QualityMode.STUDIO_1080P30.value)),
+            vertical_mode=bool(data.get("vertical_mode", False)),
         )
 
 
 @dataclass
 class RecordingSettings:
     output_dir: str = ""
-    container: str = "mp4"          # mp4 | mkv | flv | mov
-    video_codec: str = "libx264"    # libx264 | libx265 | h264_nvenc | h264_vaapi
-    preset: str = "veryfast"        # ultrafast | superfast | veryfast | faster | fast | medium
-    video_bitrate_kbps: int = 6000
-    audio_bitrate_kbps: int = 160
+    container: str = "mp4"
+    video_codec: str = "libx264"
+    preset: str = "veryfast"
+    video_bitrate_kbps: int = 12000
+    crf: int = 18
+    audio_bitrate_kbps: int = 192
     filename_pattern: str = "recording_%Y-%m-%d_%H-%M-%S"
+    prompt_compress_on_finish: bool = True
+    replay_buffer_seconds: int = 30
 
     def to_dict(self) -> Dict[str, Any]:
         return asdict(self)
@@ -309,21 +553,26 @@ class RecordingSettings:
             container=data.get("container", "mp4"),
             video_codec=data.get("video_codec", "libx264"),
             preset=data.get("preset", "veryfast"),
-            video_bitrate_kbps=int(data.get("video_bitrate_kbps", 6000)),
-            audio_bitrate_kbps=int(data.get("audio_bitrate_kbps", 160)),
+            video_bitrate_kbps=int(data.get("video_bitrate_kbps", 12000)),
+            crf=int(data.get("crf", 18)),
+            audio_bitrate_kbps=int(data.get("audio_bitrate_kbps", 192)),
             filename_pattern=data.get("filename_pattern", "recording_%Y-%m-%d_%H-%M-%S"),
+            prompt_compress_on_finish=bool(data.get("prompt_compress_on_finish", True)),
+            replay_buffer_seconds=int(data.get("replay_buffer_seconds", 30)),
         )
 
 
 @dataclass
 class StreamSettings:
-    service: str = "Custom RTMP"    # Twitch | YouTube | Kick | Custom RTMP
+    service: str = "Twitch"
     server_url: str = "rtmp://live.twitch.tv/app"
     stream_key: str = ""
-    video_bitrate_kbps: int = 4500
-    audio_bitrate_kbps: int = 128
+    video_bitrate_kbps: int = 6000
+    audio_bitrate_kbps: int = 160
     preset: str = "veryfast"
     keyframe_interval_sec: int = 2
+    auto_archive_stream: bool = False
+    extra_destinations: List[StreamDestination] = field(default_factory=list)
 
     def full_rtmp_url(self) -> str:
         base = self.server_url.rstrip("/")
@@ -331,19 +580,37 @@ class StreamSettings:
             return f"{base}/{self.stream_key}"
         return base
 
+    def active_urls(self) -> List[str]:
+        urls: List[str] = []
+        primary = self.full_rtmp_url()
+        if primary and primary.startswith(("rtmp://", "rtmps://", "srt://", "udp://")):
+            urls.append(primary)
+        for dest in self.extra_destinations:
+            if dest.enabled:
+                u = dest.full_rtmp_url()
+                if u and u.startswith(("rtmp://", "rtmps://", "srt://", "udp://")):
+                    urls.append(u)
+        return urls
+
     def to_dict(self) -> Dict[str, Any]:
-        return asdict(self)
+        d = asdict(self)
+        d["extra_destinations"] = [x.to_dict() for x in self.extra_destinations]
+        return d
 
     @classmethod
     def from_dict(cls, data: Dict[str, Any]) -> "StreamSettings":
         return cls(
-            service=data.get("service", "Custom RTMP"),
+            service=data.get("service", "Twitch"),
             server_url=data.get("server_url", "rtmp://live.twitch.tv/app"),
             stream_key=data.get("stream_key", ""),
-            video_bitrate_kbps=int(data.get("video_bitrate_kbps", 4500)),
-            audio_bitrate_kbps=int(data.get("audio_bitrate_kbps", 128)),
+            video_bitrate_kbps=int(data.get("video_bitrate_kbps", 6000)),
+            audio_bitrate_kbps=int(data.get("audio_bitrate_kbps", 160)),
             preset=data.get("preset", "veryfast"),
             keyframe_interval_sec=int(data.get("keyframe_interval_sec", 2)),
+            auto_archive_stream=bool(data.get("auto_archive_stream", False)),
+            extra_destinations=[
+                StreamDestination.from_dict(x) for x in data.get("extra_destinations", [])
+            ],
         )
 
 
@@ -370,6 +637,9 @@ class HotkeySettings:
     toggle_studio_mode: str = "Ctrl+Shift+M"
     trigger_transition: str = "Ctrl+Space"
     mute_all: str = "Ctrl+Shift+U"
+    save_replay: str = "Ctrl+Shift+B"
+    take_snapshot: str = "Ctrl+Shift+P"
+    toggle_voice_changer: str = "Ctrl+Shift+V"
 
     def to_dict(self) -> Dict[str, Any]:
         return asdict(self)
@@ -382,23 +652,43 @@ class HotkeySettings:
             toggle_studio_mode=data.get("toggle_studio_mode", "Ctrl+Shift+M"),
             trigger_transition=data.get("trigger_transition", "Ctrl+Space"),
             mute_all=data.get("mute_all", "Ctrl+Shift+U"),
+            save_replay=data.get("save_replay", "Ctrl+Shift+B"),
+            take_snapshot=data.get("take_snapshot", "Ctrl+Shift+P"),
+            toggle_voice_changer=data.get("toggle_voice_changer", "Ctrl+Shift+V"),
         )
+
+
+def default_soundboard_pads() -> List[SoundPadConfig]:
+    return [
+        SoundPadConfig(name="Airhorn", builtin_sfx="airhorn", color="#e04f5f"),
+        SoundPadConfig(name="Applause", builtin_sfx="applause", color="#2ea86e"),
+        SoundPadConfig(name="Ding!", builtin_sfx="ding", color="#eab308"),
+        SoundPadConfig(name="Whoosh", builtin_sfx="whoosh", color="#3b82f6"),
+        SoundPadConfig(name="Rimshot", builtin_sfx="rimshot", color="#a855f7"),
+        SoundPadConfig(name="Bass Drop", builtin_sfx="bass_drop", color="#ec4899"),
+        SoundPadConfig(name="Alert Chime", builtin_sfx="chime", color="#06b6d4"),
+        SoundPadConfig(name="Victory!", builtin_sfx="victory", color="#f97316"),
+    ]
 
 
 @dataclass
 class StudioProject:
-    collection_name: str = "Default Studio"
+    collection_name: str = "My Custom Studio"
+    theme: str = "midnight"             # midnight | neon | amber | slate
     scenes: List[SceneConfig] = field(default_factory=list)
     active_program_scene_id: str = ""
     active_preview_scene_id: str = ""
     studio_mode: bool = False
     transition: TransitionConfig = field(default_factory=TransitionConfig)
     audio_channels: List[AudioChannelConfig] = field(default_factory=list)
+    voice_changer: VoiceChangerConfig = field(default_factory=VoiceChangerConfig)
+    soundboard: List[SoundPadConfig] = field(default_factory=default_soundboard_pads)
     video: VideoSettings = field(default_factory=VideoSettings)
     recording: RecordingSettings = field(default_factory=RecordingSettings)
     stream: StreamSettings = field(default_factory=StreamSettings)
     audio: AudioSettings = field(default_factory=AudioSettings)
     hotkeys: HotkeySettings = field(default_factory=HotkeySettings)
+    remote_port: int = 8765
 
     def get_scene(self, scene_id: str) -> Optional[SceneConfig]:
         for s in self.scenes:
@@ -406,20 +696,57 @@ class StudioProject:
                 return s
         return None
 
+    def apply_quality_mode(self, mode: str) -> None:
+        preset = QUALITY_MODE_PRESETS.get(mode)
+        if not preset:
+            return
+        old_w = max(1, self.video.canvas_width)
+        old_h = max(1, self.video.canvas_height)
+        new_w = int(preset["canvas_width"])
+        new_h = int(preset["canvas_height"])
+        if self.video.vertical_mode:
+            new_w, new_h = new_h, new_w
+
+        sx = new_w / float(old_w)
+        sy = new_h / float(old_h)
+        if abs(sx - 1.0) > 1e-3 or abs(sy - 1.0) > 1e-3:
+            for sc in self.scenes:
+                for src in sc.sources:
+                    src.x = round(src.x * sx, 1)
+                    src.y = round(src.y * sy, 1)
+                    src.width = max(16.0, round(src.width * sx, 1))
+                    src.height = max(16.0, round(src.height * sy, 1))
+
+        self.video.quality_mode = mode
+        self.video.canvas_width = new_w
+        self.video.canvas_height = new_h
+        self.video.output_width = new_w
+        self.video.output_height = new_h
+        self.video.fps = int(preset["fps"])
+        self.recording.video_bitrate_kbps = int(preset["rec_bitrate_kbps"])
+        self.recording.preset = str(preset["preset"])
+        self.recording.crf = int(preset["crf"])
+        self.stream.video_bitrate_kbps = int(preset["stream_bitrate_kbps"])
+        self.stream.preset = str(preset["preset"])
+
     def to_dict(self) -> Dict[str, Any]:
         return {
             "collection_name": self.collection_name,
+            "theme": self.theme,
             "scenes": [s.to_dict() for s in self.scenes],
             "active_program_scene_id": self.active_program_scene_id,
             "active_preview_scene_id": self.active_preview_scene_id,
             "studio_mode": self.studio_mode,
             "transition": self.transition.to_dict(),
             "audio_channels": [a.to_dict() for a in self.audio_channels],
+            "voice_changer": self.voice_changer.to_dict(),
+            "soundboard": [p.to_dict() for p in self.soundboard],
             "video": self.video.to_dict(),
             "recording": self.recording.to_dict(),
             "stream": self.stream.to_dict(),
             "audio": self.audio.to_dict(),
             "hotkeys": self.hotkeys.to_dict(),
+            "remote_port": self.remote_port,
         }
 
     @classmethod
@@ -433,133 +760,127 @@ class StudioProject:
                 prog_id = scenes[0].id
             if prev_id not in ids:
                 prev_id = scenes[0].id
+        pads_raw = data.get("soundboard")
+        pads = [SoundPadConfig.from_dict(p) for p in pads_raw] if pads_raw else default_soundboard_pads()
         return cls(
-            collection_name=data.get("collection_name", "Default Studio"),
+            collection_name=data.get("collection_name", "My Custom Studio"),
+            theme=str(data.get("theme", "midnight")),
             scenes=scenes,
             active_program_scene_id=prog_id,
             active_preview_scene_id=prev_id,
             studio_mode=bool(data.get("studio_mode", False)),
             transition=TransitionConfig.from_dict(data.get("transition", {})),
             audio_channels=[AudioChannelConfig.from_dict(a) for a in data.get("audio_channels", [])],
+            voice_changer=VoiceChangerConfig.from_dict(data.get("voice_changer", {})),
+            soundboard=pads,
             video=VideoSettings.from_dict(data.get("video", {})),
             recording=RecordingSettings.from_dict(data.get("recording", {})),
             stream=StreamSettings.from_dict(data.get("stream", {})),
             audio=AudioSettings.from_dict(data.get("audio", {})),
             hotkeys=HotkeySettings.from_dict(data.get("hotkeys", {})),
+            remote_port=int(data.get("remote_port", 8765)),
         )
 
     @classmethod
     def create_default(cls, recordings_dir: str = "") -> "StudioProject":
-        """Create a ready-to-use multi-scene studio preset."""
-        # Scene 1: Main Broadcast
+        """Create a crisp 1080p multi-scene studio preset."""
+        # Scene 1: Main Broadcast (1920x1080 native sharp canvas)
         bg_color = SourceConfig(
             name="Studio Backdrop",
             source_type=SourceType.COLOR.value,
-            x=0, y=0, width=1280, height=720,
-            settings={"color": "#111625", "gradient": True, "color2": "#1c2842"},
+            x=0, y=0, width=1920, height=1080,
+            settings={"color": "#0e1220", "gradient": True, "color2": "#18243e"},
         )
-        screen_or_pattern = SourceConfig(
-            name="Main Display (Test Feed)",
+        main_feed = SourceConfig(
+            name="Main Display Feed",
             source_type=SourceType.TEST_PATTERN.value,
-            x=60, y=55, width=880, height=495,
-            settings={"mode": "smpte", "show_clock": True, "label": "DISPLAY FEED"},
+            x=72, y=64, width=1360, height=765,
+            settings={"mode": "smpte", "show_clock": True, "label": "DISPLAY FEED 1080P"},
         )
-        cam_placeholder = SourceConfig(
+        cam_pip = SourceConfig(
             name="Camera PiP",
             source_type=SourceType.TEST_PATTERN.value,
-            x=965, y=55, width=260, height=180,
+            x=1470, y=64, width=380, height=280,
             settings={"mode": "studio_cam", "show_clock": False, "label": "CAM 1"},
+            filters=[FilterConfig.create_default(FilterType.SHAPE_MASK, name="Rounded Cam Frame")],
         )
-        lower_third = SourceConfig(
-            name="Lower Third Banner",
-            source_type=SourceType.TEXT.value,
-            x=60, y=585, width=740, height=84,
+        ticker = SourceConfig(
+            name="Live News Ticker",
+            source_type=SourceType.TICKER.value,
+            x=72, y=940, width=1778, height=76,
             settings={
-                "text": "PYOBS STUDIO  •  LIVE BROADCAST",
-                "font_size": 32,
+                "text": "CUSTOM STUDIO LIVE   •   1080P SHARP QUALITY MODE   •   BUILT-IN VOICE CHANGER & DISCORD COMPRESSOR",
+                "speed": 115.0,
+                "font_size": 30,
                 "color": "#f4f7ff",
-                "bg_color": "#2b5ce6",
-                "bg_opacity": 0.88,
-                "outline_color": "#0b1224",
-                "outline_width": 2,
-                "align": "left",
-                "bold": True,
-                "padding": 20,
+                "bg_color": "#1a2542",
+                "bg_opacity": 0.92,
+                "accent_color": "#38bdf8",
+                "badge_text": "LIVE",
             },
         )
         scene_main = SceneConfig(
-            name="Main Broadcast",
-            sources=[bg_color, screen_or_pattern, cam_placeholder, lower_third],
+            name="Main Stage",
+            sources=[bg_color, main_feed, cam_pip, ticker],
         )
 
-        # Scene 2: Starting Soon
+        # Scene 2: Starting Soon with live countdown timer
         starting_bg = SourceConfig(
-            name="Gradient Background",
+            name="Gradient Backdrop",
             source_type=SourceType.COLOR.value,
-            x=0, y=0, width=1280, height=720,
-            settings={"color": "#1a1033", "gradient": True, "color2": "#0d223d"},
+            x=0, y=0, width=1920, height=1080,
+            settings={"color": "#150e2b", "gradient": True, "color2": "#0c2038"},
         )
         starting_title = SourceConfig(
             name="Starting Soon Title",
             source_type=SourceType.TEXT.value,
-            x=190, y=250, width=900, height=140,
+            x=260, y=280, width=1400, height=160,
             settings={
                 "text": "STREAM STARTING SOON",
-                "font_size": 60,
+                "font_size": 84,
                 "color": "#ffffff",
                 "bg_color": "#000000",
                 "bg_opacity": 0.0,
-                "outline_color": "#4c7ef3",
-                "outline_width": 3,
+                "outline_color": "#5b8cff",
+                "outline_width": 4,
                 "align": "center",
                 "bold": True,
                 "padding": 16,
             },
         )
-        starting_sub = SourceConfig(
-            name="Subtitle",
-            source_type=SourceType.TEXT.value,
-            x=290, y=405, width=700, height=70,
-            settings={
-                "text": "Powered by PyOBS Studio  •  1280x720 @ 30 FPS",
-                "font_size": 26,
-                "color": "#b7c4e0",
-                "bg_color": "#000000",
-                "bg_opacity": 0.35,
-                "outline_color": "#000000",
-                "outline_width": 1,
-                "align": "center",
-                "bold": False,
-                "padding": 14,
-            },
+        countdown = SourceConfig(
+            name="Countdown Timer",
+            source_type=SourceType.TIMER.value,
+            x=560, y=490, width=800, height=170,
+            settings=SourceConfig.default_settings(SourceType.TIMER),
         )
         scene_starting = SceneConfig(
             name="Starting Soon",
-            sources=[starting_bg, starting_title, starting_sub],
+            sources=[starting_bg, starting_title, countdown],
         )
 
         # Scene 3: Be Right Back
         brb_bg = SourceConfig(
             name="BRB Backdrop",
             source_type=SourceType.COLOR.value,
-            x=0, y=0, width=1280, height=720,
-            settings={"color": "#1b141a", "gradient": True, "color2": "#2b1628"},
+            x=0, y=0, width=1920, height=1080,
+            settings={"color": "#19111c", "gradient": True, "color2": "#2a1630"},
         )
         brb_title = SourceConfig(
             name="BRB Message",
             source_type=SourceType.TEXT.value,
-            x=240, y=280, width=800, height=130,
+            x=360, y=420, width=1200, height=180,
             settings={
                 "text": "BE RIGHT BACK",
-                "font_size": 64,
-                "color": "#ffdf70",
+                "font_size": 90,
+                "color": "#fde047",
                 "bg_color": "#000000",
                 "bg_opacity": 0.35,
                 "outline_color": "#000000",
-                "outline_width": 3,
+                "outline_width": 4,
                 "align": "center",
                 "bold": True,
-                "padding": 18,
+                "padding": 22,
             },
         )
         scene_brb = SceneConfig(
@@ -568,17 +889,33 @@ class StudioProject:
         )
 
         audio_channels = [
-            AudioChannelConfig(name="Desktop Audio", channel_type="desktop", volume=0.80, muted=False),
-            AudioChannelConfig(name="Mic / Aux", channel_type="microphone", volume=0.90, muted=False),
+            AudioChannelConfig(
+                name="Mic / Voice FX",
+                channel_type="microphone",
+                volume=0.95,
+                muted=False,
+                voice_fx_enabled=True,
+            ),
+            AudioChannelConfig(
+                name="Desktop Audio",
+                channel_type="desktop",
+                volume=0.80,
+                muted=False,
+                voice_fx_enabled=False,
+            ),
         ]
 
         return cls(
-            collection_name="Default Studio",
+            collection_name="My Custom Studio",
+            theme="midnight",
             scenes=[scene_main, scene_starting, scene_brb],
             active_program_scene_id=scene_main.id,
             active_preview_scene_id=scene_starting.id,
             studio_mode=False,
-            transition=TransitionConfig(transition_type=TransitionType.FADE.value, duration_ms=450),
+            transition=TransitionConfig(transition_type=TransitionType.FADE.value, duration_ms=420),
             audio_channels=audio_channels,
+            voice_changer=VoiceChangerConfig(),
+            soundboard=default_soundboard_pads(),
+            video=VideoSettings(),
             recording=RecordingSettings(output_dir=recordings_dir),
         )

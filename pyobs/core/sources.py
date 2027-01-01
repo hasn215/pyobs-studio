@@ -1,4 +1,4 @@
-"""Live video source backends for PyOBS Studio (all emit BGRA uint8 frames)."""
+"""Live video source backends for PyOBS Studio v2.0 (razor-sharp screen capture + rich overlays)."""
 
 from __future__ import annotations
 
@@ -27,12 +27,22 @@ def _parse_hex_rgba(hex_color: str, alpha: int = 255) -> Tuple[int, int, int, in
     return (r, g, b, max(0, min(255, alpha)))
 
 
+def _sharp_resize(frame: np.ndarray, target_w: int, target_h: int) -> np.ndarray:
+    """Use INTER_AREA when downscaling (prevents blurry desktop text) and INTER_CUBIC when upscaling."""
+    sh, sw = frame.shape[:2]
+    if sw == target_w and sh == target_h:
+        return frame
+    interp = cv2.INTER_AREA if (target_w < sw or target_h < sh) else cv2.INTER_CUBIC
+    return cv2.resize(frame, (target_w, target_h), interpolation=interp)
+
+
 def _find_font(size: int, bold: bool = False) -> ImageFont.FreeTypeFont | ImageFont.ImageFont:
     candidates = (
         [
             "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
             "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf",
             "/usr/share/fonts/truetype/freefont/FreeSansBold.ttf",
+            "C:/Windows/Fonts/segoeuib.ttf",
             "C:/Windows/Fonts/segoeui.ttf",
             "C:/Windows/Fonts/arialbd.ttf",
             "/System/Library/Fonts/Helvetica.ttc",
@@ -59,30 +69,27 @@ def _find_font(size: int, bold: bool = False) -> ImageFont.FreeTypeFont | ImageF
         return ImageFont.load_default()
 
 
-def _make_placeholder_card(width: int, height: int, title: str, subtitle: str, accent_bgr=(243, 126, 76)) -> np.ndarray:
-    """Create a crisp studio diagnostic card in BGRA when a capture device is unavailable."""
+def _make_placeholder_card(
+    width: int, height: int, title: str, subtitle: str, accent_bgr=(243, 140, 91)
+) -> np.ndarray:
     w = max(64, int(width))
     h = max(48, int(height))
     canvas = np.zeros((h, w, 4), dtype=np.uint8)
-    canvas[:, :, 0] = 34
-    canvas[:, :, 1] = 28
-    canvas[:, :, 2] = 26
+    canvas[:, :, 0] = 32
+    canvas[:, :, 1] = 24
+    canvas[:, :, 2] = 20
     canvas[:, :, 3] = 255
 
-    # Subtle grid
-    step = max(24, min(w, h) // 10)
-    canvas[::step, :, :3] = 44
-    canvas[:, ::step, :3] = 44
-
-    # Border
+    step = max(28, min(w, h) // 10)
+    canvas[::step, :, :3] = 42
+    canvas[:, ::step, :3] = 42
     cv2.rectangle(canvas, (2, 2), (w - 3, h - 3), (*accent_bgr, 255), 2)
 
-    # Text via Pillow for clean typography
     rgba = cv2.cvtColor(canvas, cv2.COLOR_BGRA2RGBA)
     img = Image.fromarray(rgba, mode="RGBA")
     draw = ImageDraw.Draw(img)
-    f_title = _find_font(max(16, min(34, h // 10)), bold=True)
-    f_sub = _find_font(max(12, min(20, h // 18)), bold=False)
+    f_title = _find_font(max(16, min(36, h // 10)), bold=True)
+    f_sub = _find_font(max(12, min(22, h // 18)), bold=False)
 
     tb = draw.textbbox((0, 0), title, font=f_title)
     tw, th = tb[2] - tb[0], tb[3] - tb[1]
@@ -96,8 +103,6 @@ def _make_placeholder_card(width: int, height: int, title: str, subtitle: str, a
 
 
 class BaseSource(ABC):
-    """Abstract base for all live video sources."""
-
     def __init__(self, config: SourceConfig):
         self.config = config
         self._closed = False
@@ -123,9 +128,9 @@ class ColorSource(BaseSource):
         w = max(2, int(target_w))
         h = max(2, int(target_h))
         s = self.config.settings
-        color = s.get("color", "#1d2b44")
+        color = s.get("color", "#111626")
         gradient = bool(s.get("gradient", False))
-        color2 = s.get("color2", "#0e1525")
+        color2 = s.get("color2", "#1d2a45")
         key = (w, h, color, gradient, color2)
         if key == self._cache_key and self._cached is not None:
             return self._cached
@@ -162,9 +167,7 @@ class ImageSource(BaseSource):
         if not path or not os.path.isfile(path):
             key = ("missing", w, h, path)
             if key != self._cache_key:
-                self._cached = _make_placeholder_card(
-                    w, h, "Image Source", "Select an image file in Properties"
-                )
+                self._cached = _make_placeholder_card(w, h, "Image Source", "Select an image file in Properties")
                 self._cache_key = key
             return self._cached
 
@@ -209,7 +212,7 @@ class TextSource(BaseSource):
         h = max(16, int(target_h))
         s = self.config.settings
         text = str(s.get("text", "Text Source"))
-        font_size = int(s.get("font_size", 48))
+        font_size = int(s.get("font_size", 52))
         color = str(s.get("color", "#ffffff"))
         bg_color = str(s.get("bg_color", "#000000"))
         bg_opacity = float(s.get("bg_opacity", 0.4))
@@ -232,17 +235,11 @@ class TextSource(BaseSource):
         draw = ImageDraw.Draw(img)
 
         if bg_alpha > 0:
-            radius = min(12, h // 4, w // 4)
+            radius = min(14, h // 4, w // 4)
             draw.rounded_rectangle([(0, 0), (w - 1, h - 1)], radius=radius, fill=bg_rgba)
 
         font = _find_font(font_size, bold=bold)
-        bbox = draw.multiline_textbbox(
-            (0, 0),
-            text,
-            font=font,
-            align=align,
-            stroke_width=max(0, outline_width),
-        )
+        bbox = draw.multiline_textbbox((0, 0), text, font=font, align=align, stroke_width=max(0, outline_width))
         tw = bbox[2] - bbox[0]
         th = bbox[3] - bbox[1]
 
@@ -269,8 +266,218 @@ class TextSource(BaseSource):
         return self._cached
 
 
+class TimerSource(BaseSource):
+    """Live Countdown Timer, Digital Clock, or Stopwatch overlay source."""
+
+    def __init__(self, config: SourceConfig):
+        super().__init__(config)
+        self._start_ts = time.perf_counter()
+        self._last_text = ""
+        self._cached: Optional[np.ndarray] = None
+        self._cache_size: Tuple[int, int] = (0, 0)
+
+    def reset_timer(self) -> None:
+        self._start_ts = time.perf_counter()
+
+    def _compute_text(self) -> str:
+        s = self.config.settings
+        mode = str(s.get("mode", "countdown"))
+        prefix = str(s.get("prefix", ""))
+        if mode == "clock":
+            return f"{prefix}{datetime.now().strftime('%H:%M:%S')}"
+        elapsed = time.perf_counter() - self._start_ts
+        if mode == "stopwatch":
+            sec = max(0, int(elapsed))
+            m, r = divmod(sec, 60)
+            h, m = divmod(m, 60)
+            return f"{prefix}{h:02d}:{m:02d}:{r:02d}"
+        dur = max(1, int(s.get("duration_sec", 300)))
+        rem = max(0, int(round(dur - elapsed)))
+        if rem <= 0:
+            return str(s.get("done_text", "WE ARE LIVE!"))
+        m, r = divmod(rem, 60)
+        h, m = divmod(m, 60)
+        if h > 0:
+            return f"{prefix}{h:02d}:{m:02d}:{r:02d}"
+        return f"{prefix}{m:02d}:{r:02d}"
+
+    def get_frame(self, target_w: int, target_h: int) -> Optional[np.ndarray]:
+        w = max(64, int(target_w))
+        h = max(32, int(target_h))
+        text = self._compute_text()
+        s = self.config.settings
+        key_text = f"{text}|{s.get('font_size')}|{s.get('color')}|{s.get('bg_color')}|{s.get('accent_color')}"
+        if key_text == self._last_text and self._cache_size == (w, h) and self._cached is not None:
+            return self._cached
+
+        bg_alpha = int(round(max(0.0, min(1.0, float(s.get("bg_opacity", 0.78)))) * 255))
+        bg_rgba = _parse_hex_rgba(str(s.get("bg_color", "#162038")), bg_alpha)
+        fg_rgba = _parse_hex_rgba(str(s.get("color", "#ffffff")), 255)
+        acc_rgba = _parse_hex_rgba(str(s.get("accent_color", "#5b8cff")), 255)
+
+        img = Image.new("RGBA", (w, h), (0, 0, 0, 0))
+        draw = ImageDraw.Draw(img)
+        if bg_alpha > 0:
+            rad = min(18, h // 4, w // 4)
+            draw.rounded_rectangle([(2, 2), (w - 3, h - 3)], radius=rad, fill=bg_rgba, outline=acc_rgba, width=3)
+
+        font = _find_font(int(s.get("font_size", 64)), bold=True)
+        bbox = draw.textbbox((0, 0), text, font=font)
+        tw, th = bbox[2] - bbox[0], bbox[3] - bbox[1]
+        draw.text(((w - tw) // 2, (h - th) // 2 - bbox[1]), text, font=font, fill=fg_rgba)
+
+        self._cached = cv2.cvtColor(np.array(img), cv2.COLOR_RGBA2BGRA)
+        self._last_text = key_text
+        self._cache_size = (w, h)
+        return self._cached
+
+
+class TickerSource(BaseSource):
+    """Animated broadcast scrolling news/social ticker bar with LIVE badge."""
+
+    def __init__(self, config: SourceConfig):
+        super().__init__(config)
+        self._start_ts = time.perf_counter()
+        self._strip_key: Optional[Tuple[Any, ...]] = None
+        self._strip_img: Optional[np.ndarray] = None
+
+    def _build_text_strip(self, h: int) -> np.ndarray:
+        s = self.config.settings
+        text = str(s.get("text", "LIVE BROADCAST")) + "     •     "
+        fsize = int(s.get("font_size", 30))
+        color = str(s.get("color", "#ffffff"))
+        key = (h, text, fsize, color)
+        if key == self._strip_key and self._strip_img is not None:
+            return self._strip_img
+
+        font = _find_font(fsize, bold=True)
+        tmp = Image.new("RGBA", (10, 10), (0, 0, 0, 0))
+        d = ImageDraw.Draw(tmp)
+        bb = d.textbbox((0, 0), text, font=font)
+        tw = max(64, bb[2] - bb[0] + 24)
+        th = bb[3] - bb[1]
+        strip = Image.new("RGBA", (tw, h), (0, 0, 0, 0))
+        sd = ImageDraw.Draw(strip)
+        sd.text((0, (h - th) // 2 - bb[1]), text, font=font, fill=_parse_hex_rgba(color, 255))
+        self._strip_img = cv2.cvtColor(np.array(strip), cv2.COLOR_RGBA2BGRA)
+        self._strip_key = key
+        return self._strip_img
+
+    def get_frame(self, target_w: int, target_h: int) -> Optional[np.ndarray]:
+        w = max(120, int(target_w))
+        h = max(36, int(target_h))
+        s = self.config.settings
+        speed = float(s.get("speed", 110.0))
+        bg_alpha = int(round(max(0.0, min(1.0, float(s.get("bg_opacity", 0.90)))) * 255))
+        bg_bgr = parse_hex_color_bgr(str(s.get("bg_color", "#1a2542")))
+        acc_bgr = parse_hex_color_bgr(str(s.get("accent_color", "#38bdf8")))
+        badge = str(s.get("badge_text", "LIVE")).strip()
+
+        frame = np.zeros((h, w, 4), dtype=np.uint8)
+        frame[:, :, :3] = bg_bgr
+        frame[:, :, 3] = bg_alpha
+        # Accent top hairline
+        frame[:3, :, :3] = acc_bgr
+        frame[:3, :, 3] = 255
+
+        strip = self._build_text_strip(h)
+        sw = strip.shape[1]
+        t = time.perf_counter() - self._start_ts
+        offset = int((t * speed) % sw)
+
+        # Tile scrolling text across ticker area
+        badge_w = min(w // 3, max(90, len(badge) * 20 + 36)) if badge else 0
+        scroll_w = max(1, w - badge_w)
+        tiled = np.concatenate([strip, strip, strip], axis=1)
+        while tiled.shape[1] < scroll_w + sw:
+            tiled = np.concatenate([tiled, strip], axis=1)
+        seg = tiled[:, offset : offset + scroll_w]
+
+        # Alpha-blend text onto ticker bar
+        ta = (seg[:, :, 3:4].astype(np.float32)) / 255.0
+        dst = frame[:, badge_w : badge_w + scroll_w, :3].astype(np.float32)
+        frame[:, badge_w : badge_w + scroll_w, :3] = np.clip(
+            seg[:, :, :3].astype(np.float32) * ta + dst * (1.0 - ta), 0, 255
+        ).astype(np.uint8)
+        frame[:, badge_w : badge_w + scroll_w, 3] = np.maximum(
+            frame[:, badge_w : badge_w + scroll_w, 3], seg[:, :, 3]
+        )
+
+        # Draw left LIVE badge block
+        if badge_w > 0:
+            frame[:, :badge_w, :3] = acc_bgr
+            frame[:, :badge_w, 3] = 255
+            rgba = cv2.cvtColor(frame[:, :badge_w], cv2.COLOR_BGRA2RGBA)
+            pimg = Image.fromarray(rgba, mode="RGBA")
+            pdraw = ImageDraw.Draw(pimg)
+            bfont = _find_font(max(14, int(h * 0.42)), bold=True)
+            bb = pdraw.textbbox((0, 0), badge, font=bfont)
+            bw, bh = bb[2] - bb[0], bb[3] - bb[1]
+            pdraw.text(((badge_w - bw) // 2, (h - bh) // 2 - bb[1]), badge, font=bfont, fill=(10, 14, 24, 255))
+            frame[:, :badge_w] = cv2.cvtColor(np.array(pimg), cv2.COLOR_RGBA2BGRA)
+
+        return frame
+
+
+class SlideshowSource(BaseSource):
+    """Automatically cycles through images in a chosen directory."""
+
+    def __init__(self, config: SourceConfig):
+        super().__init__(config)
+        self._start_ts = time.perf_counter()
+        self._files: List[str] = []
+        self._loaded_folder: str = ""
+        self._cache_key: Optional[Tuple[Any, ...]] = None
+        self._cached: Optional[np.ndarray] = None
+
+    def _scan(self, folder: str) -> None:
+        if folder == self._loaded_folder:
+            return
+        self._loaded_folder = folder
+        exts = (".png", ".jpg", ".jpeg", ".webp", ".bmp")
+        if folder and os.path.isdir(folder):
+            self._files = sorted(
+                os.path.join(folder, f) for f in os.listdir(folder) if f.lower().endswith(exts)
+            )
+        else:
+            self._files = []
+
+    def get_frame(self, target_w: int, target_h: int) -> Optional[np.ndarray]:
+        w = max(32, int(target_w))
+        h = max(32, int(target_h))
+        folder = str(self.config.settings.get("folder", "")).strip()
+        interval = max(1.0, float(self.config.settings.get("interval_sec", 5.0)))
+        keep_aspect = bool(self.config.settings.get("keep_aspect", True))
+        self._scan(folder)
+
+        if not self._files:
+            return _make_placeholder_card(w, h, "Image Slideshow", "Pick an image folder in Properties")
+
+        idx = int((time.perf_counter() - self._start_ts) / interval) % len(self._files)
+        path = self._files[idx]
+        key = (path, w, h, keep_aspect)
+        if key == self._cache_key and self._cached is not None:
+            return self._cached
+
+        try:
+            with Image.open(path) as img:
+                rgba = img.convert("RGBA")
+                if keep_aspect:
+                    rgba.thumbnail((w, h), Image.Resampling.LANCZOS)
+                    canvas = Image.new("RGBA", (w, h), (0, 0, 0, 0))
+                    canvas.paste(rgba, ((w - rgba.width) // 2, (h - rgba.height) // 2))
+                    arr = np.array(canvas)
+                else:
+                    arr = np.array(rgba.resize((w, h), Image.Resampling.LANCZOS))
+            self._cached = cv2.cvtColor(arr, cv2.COLOR_RGBA2BGRA)
+            self._cache_key = key
+            return self._cached
+        except Exception:
+            return _make_placeholder_card(w, h, "Slideshow Error", os.path.basename(path))
+
+
 class ScreenCaptureSource(BaseSource):
-    """Captures a monitor using mss on a background worker thread."""
+    """High-FPS, razor-sharp desktop monitor capture using mss + INTER_AREA scaling."""
 
     def __init__(self, config: SourceConfig):
         super().__init__(config)
@@ -338,7 +545,8 @@ class ScreenCaptureSource(BaseSource):
                     continue
 
                 elapsed = time.perf_counter() - t0
-                sleep_time = max(0.005, (1.0 / 30.0) - elapsed)
+                # Capture up to 60 Hz for smooth desktop & gameplay sharing
+                sleep_time = max(0.002, (1.0 / 60.0) - elapsed)
                 self._stop_event.wait(sleep_time)
         finally:
             try:
@@ -353,12 +561,16 @@ class ScreenCaptureSource(BaseSource):
             frame = self._latest_bgra
             err = self._error
         if frame is None:
-            return _make_placeholder_card(
-                w, h, "Screen Capture", err or "Initializing monitor capture..."
-            )
-        if frame.shape[1] != w or frame.shape[0] != h:
-            return cv2.resize(frame, (w, h), interpolation=cv2.INTER_LINEAR)
-        return frame
+            return _make_placeholder_card(w, h, "Screen Capture", err or "Initializing monitor capture...")
+        scaled = _sharp_resize(frame, w, h)
+        # Subtle text crispness enhancement when downscaling desktop captures
+        if bool(self.config.settings.get("sharpen_text", True)) and (frame.shape[1] != w or frame.shape[0] != h):
+            bgr = scaled[:, :, :3]
+            blur = cv2.GaussianBlur(bgr, (0, 0), 1.0)
+            out = scaled.copy()
+            out[:, :, :3] = cv2.addWeighted(bgr, 1.28, blur, -0.28, 0)
+            return out
+        return scaled
 
     def close(self) -> None:
         super().close()
@@ -368,8 +580,6 @@ class ScreenCaptureSource(BaseSource):
 
 
 class WebcamSource(BaseSource):
-    """Captures a camera feed via OpenCV VideoCapture on a background thread."""
-
     def __init__(self, config: SourceConfig):
         super().__init__(config)
         self._lock = threading.Lock()
@@ -401,8 +611,8 @@ class WebcamSource(BaseSource):
                     cap = cv2.VideoCapture(dev_idx)
                     self._current_device = dev_idx
                     if cap.isOpened():
-                        cap.set(cv2.CAP_PROP_FRAME_WIDTH, int(self.config.settings.get("width", 1280)))
-                        cap.set(cv2.CAP_PROP_FRAME_HEIGHT, int(self.config.settings.get("height", 720)))
+                        cap.set(cv2.CAP_PROP_FRAME_WIDTH, int(self.config.settings.get("width", 1920)))
+                        cap.set(cv2.CAP_PROP_FRAME_HEIGHT, int(self.config.settings.get("height", 1080)))
                         cap.set(cv2.CAP_PROP_FPS, int(self.config.settings.get("fps", 30)))
                     else:
                         with self._lock:
@@ -434,12 +644,8 @@ class WebcamSource(BaseSource):
             frame = self._latest_bgra
             err = self._error
         if frame is None:
-            return _make_placeholder_card(
-                w, h, "Webcam Offline", err or "Opening camera device...", accent_bgr=(90, 90, 230)
-            )
-        if frame.shape[1] != w or frame.shape[0] != h:
-            return cv2.resize(frame, (w, h), interpolation=cv2.INTER_LINEAR)
-        return frame
+            return _make_placeholder_card(w, h, "Webcam Offline", err or "Opening camera device...", accent_bgr=(90, 90, 230))
+        return _sharp_resize(frame, w, h)
 
     def close(self) -> None:
         super().close()
@@ -449,8 +655,6 @@ class WebcamSource(BaseSource):
 
 
 class MediaSource(BaseSource):
-    """Plays local video files via OpenCV with looping and speed controls."""
-
     def __init__(self, config: SourceConfig):
         super().__init__(config)
         self._cap: Optional[cv2.VideoCapture] = None
@@ -503,9 +707,7 @@ class MediaSource(BaseSource):
 
         if self._last_frame is None:
             return _make_placeholder_card(w, h, "Media Source", "Waiting for video frame...")
-        if self._last_frame.shape[1] != w or self._last_frame.shape[0] != h:
-            return cv2.resize(self._last_frame, (w, h), interpolation=cv2.INTER_LINEAR)
-        return self._last_frame
+        return _sharp_resize(self._last_frame, w, h)
 
     def close(self) -> None:
         super().close()
@@ -515,8 +717,6 @@ class MediaSource(BaseSource):
 
 
 class TestPatternSource(BaseSource):
-    """Animated broadcast test feeds (SMPTE bars, Studio Cam mock, Green Screen test)."""
-
     def __init__(self, config: SourceConfig):
         super().__init__(config)
         self._start_time = time.perf_counter()
@@ -526,41 +726,27 @@ class TestPatternSource(BaseSource):
     def _build_smpte_base(self, w: int, h: int) -> np.ndarray:
         frame = np.zeros((h, w, 4), dtype=np.uint8)
         frame[:, :, 3] = 255
-        # Classic 7-bar top section (67% height)
         top_colors_bgr = [
-            (192, 192, 192),  # Gray
-            (0, 192, 192),    # Yellow
-            (192, 192, 0),    # Cyan
-            (0, 192, 0),      # Green
-            (192, 0, 192),    # Magenta
-            (0, 0, 192),      # Red
-            (192, 0, 0),      # Blue
+            (192, 192, 192), (0, 192, 192), (192, 192, 0),
+            (0, 192, 0), (192, 0, 192), (0, 0, 192), (192, 0, 0),
         ]
         y_mid = int(h * 0.68)
         y_low = int(h * 0.78)
         bar_w = w / 7.0
         for i, col in enumerate(top_colors_bgr):
-            x0 = int(round(i * bar_w))
-            x1 = int(round((i + 1) * bar_w))
-            frame[:y_mid, x0:x1, :3] = col
+            frame[:y_mid, int(round(i * bar_w)) : int(round((i + 1) * bar_w)), :3] = col
 
-        # Reverse accent bars
         mid_colors = [
             (192, 0, 0), (16, 16, 16), (192, 0, 192), (16, 16, 16),
             (192, 192, 0), (16, 16, 16), (192, 192, 192),
         ]
         for i, col in enumerate(mid_colors):
-            x0 = int(round(i * bar_w))
-            x1 = int(round((i + 1) * bar_w))
-            frame[y_mid:y_low, x0:x1, :3] = col
+            frame[y_mid:y_low, int(round(i * bar_w)) : int(round((i + 1) * bar_w)), :3] = col
 
-        # Bottom pluge / luminance ramp
         ramp = np.linspace(16, 235, w, dtype=np.uint8)
         frame[y_low:, :, 0] = ramp
         frame[y_low:, :, 1] = ramp
         frame[y_low:, :, 2] = ramp
-
-        # Dark studio vignette overlay for readability
         cv2.rectangle(frame, (0, 0), (w - 1, h - 1), (70, 75, 92, 255), 2)
         return frame
 
@@ -569,18 +755,16 @@ class TestPatternSource(BaseSource):
         h = max(48, int(target_h))
         mode = str(self.config.settings.get("mode", "smpte"))
         show_clock = bool(self.config.settings.get("show_clock", True))
-        label = str(self.config.settings.get("label", "PYOBS STUDIO"))
+        label = str(self.config.settings.get("label", "STUDIO FEED"))
         t = time.perf_counter() - self._start_time
 
         if mode == "green_screen":
-            # Pure chroma green background with a clean floating studio badge/avatar
             frame = np.zeros((h, w, 4), dtype=np.uint8)
-            frame[:, :, 1] = 255  # Pure Green
+            frame[:, :, 1] = 255
             frame[:, :, 3] = 255
             cx = int(w * 0.5 + np.sin(t * 1.4) * (w * 0.06))
             cy = int(h * 0.52)
             r_head = max(14, min(w, h) // 7)
-            # Shoulders & head silhouette in warm studio tones
             cv2.ellipse(frame, (cx, cy + int(r_head * 1.85)), (int(r_head * 1.7), int(r_head * 1.25)), 0, 180, 360, (190, 95, 55, 255), -1)
             cv2.circle(frame, (cx, cy), r_head, (180, 200, 235, 255), -1)
             cv2.putText(frame, label, (18, h - 20), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (255, 255, 255, 255), 2, cv2.LINE_AA)
@@ -589,67 +773,43 @@ class TestPatternSource(BaseSource):
         if mode == "studio_cam":
             frame = np.zeros((h, w, 4), dtype=np.uint8)
             frame[:, :, 0] = 42
-            frame[:, :, 1] = 32
-            frame[:, :, 2] = 26
+            frame[:, :, 1] = 30
+            frame[:, :, 2] = 24
             frame[:, :, 3] = 255
             cx, cy = w // 2, h // 2
-            # Subtle pulsing studio rings
             for i in range(3):
                 rad = int(((t * 36 + i * 35) % (min(w, h) * 0.45)) + 16)
-                cv2.circle(frame, (cx, cy), rad, (120, 88, 56, 255), 1, cv2.LINE_AA)
+                cv2.circle(frame, (cx, cy), rad, (125, 92, 62, 255), 1, cv2.LINE_AA)
             r_head = max(12, min(w, h) // 6)
-            cv2.ellipse(frame, (cx, cy + int(r_head * 1.8)), (int(r_head * 1.7), int(r_head * 1.2)), 0, 180, 360, (150, 102, 68, 255), -1)
-            cv2.circle(frame, (cx, cy - r_head // 5), r_head, (195, 165, 145, 255), -1)
-            # Corner brackets + label badge
-            cv2.rectangle(frame, (10, 10), (min(w - 10, 105), 34), (20, 22, 30, 255), -1)
-            cv2.circle(frame, (22, 22), 5, (70, 70, 235, 255), -1)
-            cv2.putText(frame, label[:10], (33, 27), cv2.FONT_HERSHEY_SIMPLEX, 0.48, (235, 240, 250, 255), 1, cv2.LINE_AA)
-            cv2.rectangle(frame, (1, 1), (w - 2, h - 2), (243, 126, 76, 255), 2)
+            cv2.ellipse(frame, (cx, cy + int(r_head * 1.8)), (int(r_head * 1.7), int(r_head * 1.2)), 0, 180, 360, (165, 108, 72, 255), -1)
+            cv2.circle(frame, (cx, cy - r_head // 5), r_head, (195, 168, 148, 255), -1)
+            cv2.rectangle(frame, (12, 12), (min(w - 12, 118), 38), (16, 18, 26, 255), -1)
+            cv2.circle(frame, (24, 25), 5, (70, 70, 240, 255), -1)
+            cv2.putText(frame, label[:10], (36, 30), cv2.FONT_HERSHEY_SIMPLEX, 0.52, (235, 240, 250, 255), 1, cv2.LINE_AA)
             return frame
 
-        # Default: SMPTE broadcast bars with animated sweep + clock
         key = ("smpte", w, h)
         if key != self._base_key or self._base_frame is None:
             self._base_frame = self._build_smpte_base(w, h)
             self._base_key = key
 
         frame = self._base_frame.copy()
-        # Moving broadcast sweep line
-        sweep_x = int((t * 140) % w)
+        sweep_x = int((t * 160) % w)
         cv2.line(frame, (sweep_x, 0), (sweep_x, int(h * 0.68)), (255, 255, 255, 255), 2)
 
-        # Center status box
-        box_w = min(w - 40, max(240, int(w * 0.46)))
-        box_h = min(h - 40, max(68, int(h * 0.22)))
+        box_w = min(w - 40, max(280, int(w * 0.44)))
+        box_h = min(h - 40, max(76, int(h * 0.22)))
         bx = (w - box_w) // 2
         by = (int(h * 0.68) - box_h) // 2
-        overlay = frame[by : by + box_h, bx : bx + box_w, :3].astype(np.float32) * 0.22
+        overlay = frame[by : by + box_h, bx : bx + box_w, :3].astype(np.float32) * 0.20
         frame[by : by + box_h, bx : bx + box_w, :3] = overlay.astype(np.uint8)
-        cv2.rectangle(frame, (bx, by), (bx + box_w, by + box_h), (243, 126, 76, 255), 2)
+        cv2.rectangle(frame, (bx, by), (bx + box_w, by + box_h), (248, 189, 56, 255), 2)
 
-        scale_main = max(0.55, min(1.0, box_w / 380.0))
-        cv2.putText(
-            frame,
-            label,
-            (bx + 18, by + int(box_h * 0.44)),
-            cv2.FONT_HERSHEY_SIMPLEX,
-            scale_main,
-            (245, 248, 255, 255),
-            2,
-            cv2.LINE_AA,
-        )
+        scale_main = max(0.65, min(1.25, box_w / 400.0))
+        cv2.putText(frame, label, (bx + 22, by + int(box_h * 0.44)), cv2.FONT_HERSHEY_SIMPLEX, scale_main, (245, 248, 255, 255), 2, cv2.LINE_AA)
         if show_clock:
             tc = datetime.now().strftime("%H:%M:%S") + f".{int((t % 1.0) * 30):02d}"
-            cv2.putText(
-                frame,
-                f"TC {tc}  |  {w}x{h}",
-                (bx + 18, by + int(box_h * 0.80)),
-                cv2.FONT_HERSHEY_SIMPLEX,
-                scale_main * 0.72,
-                (170, 210, 255, 255),
-                1,
-                cv2.LINE_AA,
-            )
+            cv2.putText(frame, f"TC {tc}  |  {w}x{h}", (bx + 22, by + int(box_h * 0.80)), cv2.FONT_HERSHEY_SIMPLEX, scale_main * 0.7, (175, 220, 255, 255), 2, cv2.LINE_AA)
         return frame
 
 
@@ -669,4 +829,10 @@ def create_source_backend(config: SourceConfig) -> BaseSource:
         return MediaSource(config)
     if st == SourceType.TEST_PATTERN.value:
         return TestPatternSource(config)
+    if st == SourceType.TIMER.value:
+        return TimerSource(config)
+    if st == SourceType.TICKER.value:
+        return TickerSource(config)
+    if st == SourceType.SLIDESHOW.value:
+        return SlideshowSource(config)
     return ColorSource(config)
