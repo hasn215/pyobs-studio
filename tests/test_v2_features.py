@@ -226,7 +226,7 @@ def test_custom_v2_ui_layout_and_dialogs(tmp_path: Path):
 
     # Snapshot PNG
     win.take_snapshot()
-    snaps = list(tmp_path.glob("snapshot_*.png"))
+    snaps = list(tmp_path.rglob("snapshot_*.png"))
     assert len(snaps) == 1
 
     win.close()

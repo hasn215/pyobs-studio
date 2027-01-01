@@ -541,7 +541,17 @@ class RecordingSettings:
     audio_bitrate_kbps: int = 192
     filename_pattern: str = "recording_%Y-%m-%d_%H-%M-%S"
     prompt_compress_on_finish: bool = True
-    replay_buffer_seconds: int = 30
+    replay_buffer_seconds: int = 60
+    replay_storage: str = "ram"             # ram | disk
+    discord_copy_max_mb: float = 9.5        # 9.5 (Free) | 19.5 | 24.0 | 48.0
+    sort_by_game: bool = True
+    separate_audio_tracks: bool = False
+    use_hevc: bool = False
+    stretch_to_fill: bool = True
+    show_mouse: bool = True
+    notification_sounds: bool = True
+    start_with_windows: bool = False
+    high_priority: bool = True
 
     def to_dict(self) -> Dict[str, Any]:
         return asdict(self)
@@ -558,7 +568,17 @@ class RecordingSettings:
             audio_bitrate_kbps=int(data.get("audio_bitrate_kbps", 192)),
             filename_pattern=data.get("filename_pattern", "recording_%Y-%m-%d_%H-%M-%S"),
             prompt_compress_on_finish=bool(data.get("prompt_compress_on_finish", True)),
-            replay_buffer_seconds=int(data.get("replay_buffer_seconds", 30)),
+            replay_buffer_seconds=int(data.get("replay_buffer_seconds", 60)),
+            replay_storage=str(data.get("replay_storage", "ram")),
+            discord_copy_max_mb=float(data.get("discord_copy_max_mb", 9.5)),
+            sort_by_game=bool(data.get("sort_by_game", True)),
+            separate_audio_tracks=bool(data.get("separate_audio_tracks", False)),
+            use_hevc=bool(data.get("use_hevc", False)),
+            stretch_to_fill=bool(data.get("stretch_to_fill", True)),
+            show_mouse=bool(data.get("show_mouse", True)),
+            notification_sounds=bool(data.get("notification_sounds", True)),
+            start_with_windows=bool(data.get("start_with_windows", False)),
+            high_priority=bool(data.get("high_priority", True)),
         )
 
 
@@ -632,13 +652,14 @@ class AudioSettings:
 
 @dataclass
 class HotkeySettings:
-    toggle_recording: str = "Ctrl+Shift+R"
+    toggle_recording: str = "Ctrl+F9"
     toggle_streaming: str = "Ctrl+Shift+S"
     toggle_studio_mode: str = "Ctrl+Shift+M"
     trigger_transition: str = "Ctrl+Space"
-    mute_all: str = "Ctrl+Shift+U"
-    save_replay: str = "Ctrl+Shift+B"
-    take_snapshot: str = "Ctrl+Shift+P"
+    mute_all: str = "Ctrl+F6"
+    save_replay: str = "Ctrl+F10"
+    take_snapshot: str = "Ctrl+F11"
+    copy_for_discord: str = "Ctrl+F7"
     toggle_voice_changer: str = "Ctrl+Shift+V"
 
     def to_dict(self) -> Dict[str, Any]:
@@ -647,13 +668,14 @@ class HotkeySettings:
     @classmethod
     def from_dict(cls, data: Dict[str, Any]) -> "HotkeySettings":
         return cls(
-            toggle_recording=data.get("toggle_recording", "Ctrl+Shift+R"),
+            toggle_recording=data.get("toggle_recording", "Ctrl+F9"),
             toggle_streaming=data.get("toggle_streaming", "Ctrl+Shift+S"),
             toggle_studio_mode=data.get("toggle_studio_mode", "Ctrl+Shift+M"),
             trigger_transition=data.get("trigger_transition", "Ctrl+Space"),
-            mute_all=data.get("mute_all", "Ctrl+Shift+U"),
-            save_replay=data.get("save_replay", "Ctrl+Shift+B"),
-            take_snapshot=data.get("take_snapshot", "Ctrl+Shift+P"),
+            mute_all=data.get("mute_all", "Ctrl+F6"),
+            save_replay=data.get("save_replay", "Ctrl+F10"),
+            take_snapshot=data.get("take_snapshot", "Ctrl+F11"),
+            copy_for_discord=data.get("copy_for_discord", "Ctrl+F7"),
             toggle_voice_changer=data.get("toggle_voice_changer", "Ctrl+Shift+V"),
         )
 
@@ -673,8 +695,8 @@ def default_soundboard_pads() -> List[SoundPadConfig]:
 
 @dataclass
 class StudioProject:
-    collection_name: str = "My Custom Studio"
-    theme: str = "midnight"             # midnight | neon | amber | slate
+    collection_name: str = "Studio One"
+    theme: str = "ember"                # ember | midnight | neon | slate
     scenes: List[SceneConfig] = field(default_factory=list)
     active_program_scene_id: str = ""
     active_preview_scene_id: str = ""
@@ -906,8 +928,8 @@ class StudioProject:
         ]
 
         return cls(
-            collection_name="My Custom Studio",
-            theme="midnight",
+            collection_name="Studio One",
+            theme="ember",
             scenes=[scene_main, scene_starting, scene_brb],
             active_program_scene_id=scene_main.id,
             active_preview_scene_id=scene_starting.id,

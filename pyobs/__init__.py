@@ -1,4 +1,4 @@
-"""PyOBS Studio v2.0 — Custom Creator Broadcast & Voice Studio."""
+"""Studio One v3.0 — User-Friendly Game Recorder, Clips Studio, Voice Changer & Broadcaster."""
 
-__version__ = "2.0.1"
+__version__ = "3.0.0"
 __app_name__ = "Studio One"

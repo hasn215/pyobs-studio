@@ -5,9 +5,27 @@ from __future__ import annotations
 from typing import Dict
 
 THEME_PALETTES: Dict[str, Dict[str, str]] = {
+    "ember": {
+        "label": "Studio Ember",
+        "bg": "#111521",
+        "sidebar": "#0d101a",
+        "surface": "#181d2c",
+        "surface2": "#20273a",
+        "elevated": "#273047",
+        "border": "#262f45",
+        "border_hi": "#394666",
+        "text": "#f1f4fb",
+        "muted": "#8e99b3",
+        "accent": "#f97316",
+        "accent_hover": "#fb923c",
+        "accent2": "#ea580c",
+        "voice": "#f97316",
+        "voice_hover": "#fb923c",
+    },
     "midnight": {
         "label": "Midnight Electric",
         "bg": "#0b0e14",
+        "sidebar": "#080b10",
         "surface": "#121722",
         "surface2": "#181f2e",
         "elevated": "#1f283b",
@@ -24,6 +42,7 @@ THEME_PALETTES: Dict[str, Dict[str, str]] = {
     "neon": {
         "label": "Cyber Neon",
         "bg": "#0d0914",
+        "sidebar": "#090610",
         "surface": "#151022",
         "surface2": "#1d1630",
         "elevated": "#271e40",
@@ -37,25 +56,10 @@ THEME_PALETTES: Dict[str, Dict[str, str]] = {
         "voice": "#ec4899",
         "voice_hover": "#f472b6",
     },
-    "amber": {
-        "label": "Broadcast Amber",
-        "bg": "#110f0d",
-        "surface": "#1a1613",
-        "surface2": "#231e19",
-        "elevated": "#2e2720",
-        "border": "#3b3228",
-        "border_hi": "#574939",
-        "text": "#f7f2eb",
-        "muted": "#a89b8c",
-        "accent": "#f59e0b",
-        "accent_hover": "#fbbf24",
-        "accent2": "#fb923c",
-        "voice": "#f97316",
-        "voice_hover": "#fb923c",
-    },
     "slate": {
         "label": "Emerald Slate",
         "bg": "#101317",
+        "sidebar": "#0b0d11",
         "surface": "#171b21",
         "surface2": "#1f252d",
         "elevated": "#28303b",
@@ -72,14 +76,85 @@ THEME_PALETTES: Dict[str, Dict[str, str]] = {
 }
 
 
-def get_theme_qss(theme_name: str = "midnight") -> str:
-    p = THEME_PALETTES.get(theme_name, THEME_PALETTES["midnight"])
+def get_theme_qss(theme_name: str = "ember") -> str:
+    p = THEME_PALETTES.get(theme_name, THEME_PALETTES["ember"])
+    sb = p.get("sidebar", p["bg"])
     return f"""
 QMainWindow, QDialog, QWidget {{
     background-color: {p['bg']};
     color: {p['text']};
     font-family: "Segoe UI", "Inter", "DejaVu Sans", sans-serif;
-    font-size: 12px;
+    font-size: 13px;
+}}
+
+/* Calm Crust-style Left Navigation Sidebar */
+QFrame#navSidebar {{
+    background-color: {sb};
+    border-right: 1px solid {p['border']};
+}}
+QPushButton#navItem {{
+    background-color: transparent;
+    color: {p['muted']};
+    border: none;
+    border-left: 3px solid transparent;
+    border-radius: 8px;
+    padding: 10px 14px;
+    text-align: left;
+    font-size: 13px;
+    font-weight: 600;
+}}
+QPushButton#navItem:hover {{
+    background-color: {p['surface']};
+    color: {p['text']};
+}}
+QPushButton#navItem:checked {{
+    background-color: {p['surface2']};
+    color: #ffffff;
+    border-left: 3px solid {p['accent']};
+    font-weight: 700;
+}}
+
+/* Rounded Settings & Media Cards */
+QFrame#settingsCardBox {{
+    background-color: {p['surface']};
+    border: 1px solid {p['border']};
+    border-radius: 12px;
+}}
+QFrame#mediaCard {{
+    background-color: {p['surface']};
+    border: 1px solid {p['border']};
+    border-radius: 12px;
+}}
+QFrame#mediaCard:hover {{
+    border-color: {p['border_hi']};
+}}
+QLabel#pageTitle {{
+    font-size: 22px;
+    font-weight: 700;
+    color: {p['text']};
+    background: transparent;
+}}
+QPushButton#accentActionBtn {{
+    background-color: {p['accent']};
+    border: none;
+    color: #ffffff;
+    border-radius: 9px;
+    padding: 9px 18px;
+    font-size: 13px;
+    font-weight: 700;
+}}
+QPushButton#accentActionBtn:hover {{
+    background-color: {p['accent_hover']};
+}}
+QPushButton#linkBtn {{
+    background: transparent;
+    border: none;
+    color: {p['accent']};
+    font-weight: 700;
+    padding: 4px 8px;
+}}
+QPushButton#linkBtn:hover {{
+    color: {p['accent_hover']};
 }}
 
 QMenuBar {{
