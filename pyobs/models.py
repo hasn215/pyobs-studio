@@ -603,7 +603,13 @@ class StreamSettings:
     def active_urls(self) -> List[str]:
         urls: List[str] = []
         primary = self.full_rtmp_url()
-        if primary and primary.startswith(("rtmp://", "rtmps://", "srt://", "udp://")):
+        is_custom = (self.service or "").lower().startswith("custom")
+        has_valid_primary = (
+            bool(primary)
+            and primary.startswith(("rtmp://", "rtmps://", "srt://", "udp://"))
+            and (bool(self.stream_key.strip()) or is_custom)
+        )
+        if has_valid_primary:
             urls.append(primary)
         for dest in self.extra_destinations:
             if dest.enabled:

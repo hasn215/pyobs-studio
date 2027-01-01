@@ -655,7 +655,8 @@ class MainWindow(QMainWindow):
             return
         tray = QSystemTrayIcon(_make_app_icon(), self)
         tray.setToolTip(f"{__app_name__} v{__version__}")
-        menu = QMenu()
+        menu = QMenu(self)
+        self._tray_menu = menu
         menu.addAction("Open Studio One", self._restore_window)
         menu.addSeparator()
         menu.addAction("Save Replay", self.handle_replay_button)
@@ -1436,6 +1437,13 @@ class MainWindow(QMainWindow):
             pass
         if self._tray is not None:
             self._tray.hide()
+        for page_name in ("clips_page", "settings_page", "screenshots_page"):
+            page = getattr(self, page_name, None)
+            if page is not None and hasattr(page, "shutdown"):
+                try:
+                    page.shutdown()
+                except Exception:
+                    pass
         self.remote_server.stop()
         self.replay_buffer.stop()
         self.outputs.shutdown()

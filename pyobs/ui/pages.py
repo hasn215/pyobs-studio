@@ -565,12 +565,53 @@ class AppSettingsPage(QWidget):
             self.project.stream.server_url = STREAM_SERVICES[svc]
 
     def _run_optimize(self) -> None:
-        msg = optimize_performance(set_high_priority=True, close_competing=True)
+        ans = QMessageBox.question(
+            self,
+            "Boost Performance",
+            "Raise Studio One's priority and close competing apps (browsers' GPU helpers, etc.)?\n"
+            "Choose No to only raise priority.",
+        )
+        close_apps = ans == QMessageBox.StandardButton.Yes
+        msg = optimize_performance(set_high_priority=True, close_competing=close_apps)
         self.opt_btn.setText("Optimized ✓")
         self.status_message.emit(msg)
 
     def _check_updates(self) -> None:
-        has_upd, latest, url = check_github_updates(current_version=__version__)
+        from PyQt6.QtCore import QThread, pyqtSignal
+
+        class _UpdWorker(QThread):
+            result = pyqtSignal(object)
+
+            def run(self_inner) -> None:
+                try:
+                    self_inner.result.emit(check_github_updates(current_version=__version__))
+                except Exception as exc:  # pragma: no cover - network
+                    self_inner.result.emit((False, f"error: {exc}", ""))
+
+        btn = self.sender()
+        if btn is not None and hasattr(btn, "setEnabled"):
+            btn.setEnabled(False)
+        worker = _UpdWorker(self)
+        self._upd_worker = worker
+
+        def _done(res) -> None:
+            if btn is not None and hasattr(btn, "setEnabled"):
+                btn.setEnabled(True)
+            self._show_update_result(*res)
+
+        worker.result.connect(_done)
+        worker.finished.connect(worker.deleteLater)
+        worker.start()
+
+    def shutdown(self) -> None:
+        w = getattr(self, "_upd_worker", None)
+        try:
+            if w is not None and w.isRunning():
+                w.wait(3000)
+        except RuntimeError:
+            pass
+
+    def _show_update_result(self, has_upd, latest, url) -> None:
         if has_upd:
             ans = QMessageBox.question(
                 self,

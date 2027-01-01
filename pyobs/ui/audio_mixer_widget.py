@@ -364,6 +364,8 @@ class AudioMixerWidget(QWidget):
         dlg = AudioChannelConfigDialog(parent=self)
         if dlg.exec() == QDialog.DialogCode.Accepted:
             cfg = dlg.apply_to(AudioChannelConfig())
+            if hasattr(cfg, "voice_fx_enabled"):
+                cfg.voice_fx_enabled = getattr(cfg, "channel_type", "microphone") == "microphone"
             self.channels.append(cfg)
             self.rebuild(self.channels)
             self.channels_changed.emit()

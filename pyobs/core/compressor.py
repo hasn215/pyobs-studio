@@ -119,6 +119,8 @@ def probe_video_info(video_path: str) -> VideoInfo:
                 [ffmpeg_bin, "-hide_banner", "-i", video_path],
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 timeout=12,
                 **_no_window_kwargs(),
             )
@@ -144,8 +146,8 @@ def probe_video_info(video_path: str) -> VideoInfo:
 
 def _compute_target_bitrates(target_mb: float, duration_sec: float) -> Tuple[int, int, Optional[int]]:
     """Return (video_kbps, audio_kbps, recommended_max_height) to hit target_mb reliably."""
-    # Reserve ~5% for MP4 container overhead
-    total_kbps = (target_mb * 0.95 * 8192.0) / max(1.0, duration_sec)
+    # Reserve ~7% for MP4 container overhead + rate-control margin so Discord strict limits never overshoot
+    total_kbps = (target_mb * 0.93 * 8192.0) / max(1.0, duration_sec)
     if total_kbps < 260:
         audio_kbps = 48
     elif total_kbps < 650:
@@ -156,7 +158,6 @@ def _compute_target_bitrates(target_mb: float, duration_sec: float) -> Tuple[int
         audio_kbps = 128
 
     video_kbps = max(120, int(total_kbps - audio_kbps))
-    # Smart resolution ceiling based on available video bitrate so frames stay clean, not blocky
     if video_kbps < 450:
         rec_h = 480
     elif video_kbps < 1200:
@@ -172,8 +173,11 @@ def compress_video(
     custom_target_mb: Optional[float] = None,
     output_path: Optional[str] = None,
     progress_callback: Optional[Callable[[float, str], None]] = None,
+    cancel_event=None,
 ) -> CompressionResult:
-    """Compress a video file using FFmpeg with real-time progress callbacks."""
+    """Compress a video file using FFmpeg with deadlock-free progress streaming & cancellation."""
+    import threading
+
     ffmpeg_bin = find_ffmpeg()
     if not ffmpeg_bin:
         raise RuntimeError("FFmpeg not found.")
@@ -185,13 +189,16 @@ def compress_video(
     target_mb = custom_target_mb if custom_target_mb is not None else (preset.target_mb if preset else 9.3)
     suffix = f"_{int(custom_target_mb)}mb" if custom_target_mb is not None else (preset.suffix if preset else "_compressed")
 
-    src_p = Path(input_path)
-    out_p = Path(output_path) if output_path else src_p.with_name(f"{src_p.stem}{suffix}.mp4")
+    src_p = Path(input_path).resolve()
+    out_p = Path(output_path).resolve() if output_path else src_p.with_name(f"{src_p.stem}{suffix}.mp4")
+    if out_p == src_p:
+        out_p = src_p.with_name(f"{src_p.stem}_compressed.mp4")
 
     cmd: List[str] = [
         ffmpeg_bin,
         "-y",
         "-hide_banner",
+        "-loglevel", "error",
         "-i", str(src_p),
     ]
 
@@ -199,17 +206,18 @@ def compress_video(
 
     if target_mb is not None:
         v_kbps, a_kbps, rec_h = _compute_target_bitrates(target_mb, info.duration_sec)
-        max_h = min(rec_h, preset.max_height) if (preset and preset.max_height) else rec_h
+        # Only apply preset max_height when NOT using a custom target MB (fixes 25/50MB clamped to 720p!)
+        max_h = min(rec_h, preset.max_height) if (custom_target_mb is None and preset and preset.max_height) else rec_h
         if info.height > max_h:
             vf_filters.append(f"scale=-2:{max_h}:flags=lanczos")
         if vf_filters:
             cmd += ["-vf", ",".join(vf_filters)]
         cmd += [
             "-c:v", "libx264",
-            "-preset", "medium",
+            "-preset", "fast",
             "-pix_fmt", "yuv420p",
             "-b:v", f"{v_kbps}k",
-            "-maxrate", f"{int(v_kbps * 1.15)}k",
+            "-maxrate", f"{int(v_kbps * 1.1)}k",
             "-bufsize", f"{int(v_kbps * 2)}k",
             "-c:a", "aac",
             "-b:a", f"{a_kbps}k",
@@ -223,7 +231,7 @@ def compress_video(
             cmd += ["-vf", ",".join(vf_filters)]
         cmd += [
             "-c:v", "libx264",
-            "-preset", "medium",
+            "-preset", "fast",
             "-crf", str(crf),
             "-pix_fmt", "yuv420p",
             "-c:a", "aac",
@@ -241,28 +249,68 @@ def compress_video(
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=True,
+        encoding="utf-8",
+        errors="replace",
         bufsize=1,
         **_no_window_kwargs(),
     )
 
-    assert proc.stdout is not None
-    for line in proc.stdout:
-        line = line.strip()
-        if line.startswith("out_time_us="):
-            try:
-                us = int(line.split("=", 1)[1])
-                cur_sec = us / 1_000_000.0
-                pct = min(99.0, max(0.0, (cur_sec / info.duration_sec) * 100.0))
-                if progress_callback:
-                    progress_callback(pct, f"Compressing... {pct:.0f}%")
-            except ValueError:
-                pass
-        elif line == "progress=end" and progress_callback:
-            progress_callback(100.0, "Finalizing MP4...")
+    # Drain stderr concurrently so FFmpeg never deadlocks on full Windows 4KB pipe buffer
+    stderr_chunks: List[str] = []
 
-    rc = proc.wait()
+    def _drain_stderr() -> None:
+        if proc.stderr is None:
+            return
+        try:
+            for chunk in proc.stderr:
+                stderr_chunks.append(chunk)
+        except Exception:
+            pass
+
+    err_thr = threading.Thread(target=_drain_stderr, daemon=True)
+    err_thr.start()
+
+    try:
+        assert proc.stdout is not None
+        for line in proc.stdout:
+            if cancel_event is not None and cancel_event.is_set():
+                proc.terminate()
+                raise RuntimeError("Compression cancelled.")
+            line = line.strip()
+            if line.startswith("out_time_us="):
+                try:
+                    us = int(line.split("=", 1)[1])
+                    cur_sec = us / 1_000_000.0
+                    pct = min(99.0, max(0.0, (cur_sec / info.duration_sec) * 100.0))
+                    if progress_callback:
+                        progress_callback(pct, f"Compressing... {pct:.0f}%")
+                except ValueError:
+                    pass
+            elif line == "progress=end" and progress_callback:
+                progress_callback(100.0, "Finalizing MP4...")
+
+        rc = proc.wait()
+        err_thr.join(timeout=2.0)
+    except Exception:
+        try:
+            proc.terminate()
+            proc.wait(timeout=2.0)
+        except Exception:
+            try:
+                proc.kill()
+            except Exception:
+                pass
+        raise
+    finally:
+        for pipe_stream in (proc.stdout, proc.stderr):
+            if pipe_stream is not None:
+                try:
+                    pipe_stream.close()
+                except Exception:
+                    pass
+
     if rc != 0:
-        err = (proc.stderr.read() if proc.stderr else "").strip()
+        err = "".join(stderr_chunks).strip()
         raise RuntimeError(f"Compression failed (exit {rc}): {err[-300:]}")
 
     out_size = os.path.getsize(out_p) if out_p.is_file() else 0

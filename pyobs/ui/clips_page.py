@@ -9,6 +9,7 @@ from datetime import datetime
 from typing import List, Optional, Set
 
 import cv2
+import numpy as np
 from PyQt6.QtCore import Qt, QThread, QTimer, pyqtSignal
 from PyQt6.QtGui import QImage, QKeyEvent, QPixmap
 from PyQt6.QtWidgets import (
@@ -172,6 +173,8 @@ class ClipTrimmerWidget(QWidget):
             fps = cap.get(cv2.CAP_PROP_FPS)
             self._fps = fps if fps and 5.0 <= fps <= 240.0 else 30.0
             self._cap = cap
+        else:
+            cap.release()
         self.scrubber.set_duration(self._duration)
         self._on_range_changed(0.0, self._duration)
         self._seek_to(0.0)
@@ -180,16 +183,27 @@ class ClipTrimmerWidget(QWidget):
     def _render_frame(self, bgr) -> None:
         if bgr is None or bgr.size == 0:
             return
-        rgb = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
-        h, w, ch = rgb.shape
-        qimg = QImage(rgb.data, w, h, ch * w, QImage.Format.Format_RGB888).copy()
-        pix = QPixmap.fromImage(qimg).scaled(
-            max(320, self.video_lbl.width() - 8),
-            max(180, self.video_lbl.height() - 8),
-            Qt.AspectRatioMode.KeepAspectRatio,
-            Qt.TransformationMode.SmoothTransformation,
-        )
-        self.video_lbl.setPixmap(pix)
+        h, w = bgr.shape[:2]
+        tw = max(320, self.video_lbl.width() - 8)
+        th = max(180, self.video_lbl.height() - 8)
+        scale = min(tw / w, th / h)
+        if abs(scale - 1.0) > 0.01:
+            bgr = cv2.resize(bgr, (max(1, int(w * scale)), max(1, int(h * scale))),
+                             interpolation=cv2.INTER_AREA if scale < 1 else cv2.INTER_LINEAR)
+        bgr = np.ascontiguousarray(bgr[:, :, :3])
+        h, w = bgr.shape[:2]
+        qimg = QImage(bgr.data, w, h, w * 3, QImage.Format.Format_BGR888)
+        self.video_lbl.setPixmap(QPixmap.fromImage(qimg))
+
+    def cleanup(self) -> None:
+        self._stop_playback()
+        if self._cap is not None:
+            self._cap.release()
+            self._cap = None
+
+    def hideEvent(self, event) -> None:
+        self._stop_playback()
+        super().hideEvent(event)
 
     def _seek_to(self, sec: float) -> None:
         self._cur_sec = max(0.0, min(self._duration, sec))
@@ -459,7 +473,23 @@ class ClipsGalleryPage(QWidget):
         worker.done.connect(_ok)
         worker.failed.connect(lambda err: self.status_message.emit(f"Copy for Discord failed: {err}"))
         self._workers.append(worker)
+
+        def _cleanup() -> None:
+            if worker in self._workers:
+                self._workers.remove(worker)
+            worker.deleteLater()
+
+        worker.finished.connect(_cleanup)
         worker.start()
+
+    def shutdown(self) -> None:
+        try:
+            self.trimmer.cleanup()
+        except Exception:
+            pass
+        for w in list(self._workers):
+            w.wait(3000)
+        self._workers.clear()
 
     def _delete_clip(self, path: str) -> None:
         try:

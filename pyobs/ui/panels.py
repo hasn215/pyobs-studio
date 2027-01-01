@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import threading
 import shutil
 import subprocess
 import sys
@@ -545,6 +546,7 @@ class _CompressWorker(QThread):
         self.input_path = input_path
         self.preset_id = preset_id
         self.custom_mb = custom_mb
+        self.cancel_event = threading.Event()
 
     def run(self) -> None:
         try:
@@ -553,6 +555,7 @@ class _CompressWorker(QThread):
                 preset_id=self.preset_id,
                 custom_target_mb=self.custom_mb,
                 progress_callback=lambda pct, msg: self.progress.emit(pct, msg),
+                cancel_event=self.cancel_event,
             )
             self.finished_ok.emit(res)
         except Exception as exc:
@@ -724,6 +727,13 @@ class VideoCompressorDialog(QDialog):
         self._worker.failed.connect(self._on_failed)
         self._worker.start()
 
+    def done(self, r: int) -> None:
+        w = self._worker
+        if w is not None and w.isRunning():
+            w.cancel_event.set()
+            w.wait(5000)
+        super().done(r)
+
     def _on_progress(self, pct: float, msg: str) -> None:
         self.progress.setValue(int(round(pct)))
         self.status_lbl.setText(msg)
@@ -735,8 +745,9 @@ class VideoCompressorDialog(QDialog):
             try:
                 shutil.move(res.output_path, res.input_path)
                 final_path = res.input_path
-            except Exception:
-                pass
+                res.output_path = final_path
+            except Exception as exc:
+                self.status_lbl.setText(f"Could not replace original: {exc}")
         orig_mb = res.original_bytes / (1024 * 1024)
         new_mb = res.compressed_bytes / (1024 * 1024)
         self.progress.setValue(100)

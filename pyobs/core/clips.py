@@ -43,13 +43,17 @@ def _thumbs_dir(base_dir: str) -> Path:
 
 
 def ensure_video_thumbnail(video_path: str, base_dir: str) -> str:
-    """Extract and cache a crisp 320x180 JPEG thumbnail for a video clip."""
+    """Extract and cache a crisp 320x180 JPEG thumbnail for a video clip (Windows Unicode-safe)."""
+    import hashlib
+
     vp = Path(video_path)
     if not vp.is_file():
         return ""
     stat = vp.stat()
     tdir = _thumbs_dir(base_dir)
-    thumb = tdir / f"{vp.stem}_{int(stat.st_mtime)}.jpg"
+    # Include short path hash so identical filenames in different game folders never collide
+    phash = hashlib.md5(str(vp).encode("utf-8", errors="ignore")).hexdigest()[:8]
+    thumb = tdir / f"{vp.stem}_{phash}_{int(stat.st_mtime)}.jpg"
     if thumb.is_file():
         return str(thumb)
 
@@ -66,14 +70,16 @@ def ensure_video_thumbnail(video_path: str, base_dir: str) -> str:
             ok, frame = cap.read()
         if ok and frame is not None:
             resized = cv2.resize(frame, (320, 180), interpolation=cv2.INTER_AREA)
-            cv2.imwrite(str(thumb), resized, [int(cv2.IMWRITE_JPEG_QUALITY), 85])
-            return str(thumb)
+            ok_enc, buf = cv2.imencode(".jpg", resized, [int(cv2.IMWRITE_JPEG_QUALITY), 85])
+            if ok_enc:
+                thumb.write_bytes(buf.tobytes())
+                return str(thumb)
     finally:
         cap.release()
     return ""
 
 
-def scan_clips(base_dir: str, category_filter: str = "All") -> List[MediaItem]:
+def scan_clips(base_dir: str, category_filter: str = "All", generate_thumbs: bool = True) -> List[MediaItem]:
     """Recursively scan recorded clips sorted newest-first."""
     root = Path(base_dir)
     if not root.is_dir():
@@ -89,6 +95,7 @@ def scan_clips(base_dir: str, category_filter: str = "All") -> List[MediaItem]:
         if category_filter not in ("All", "All games") and category != category_filter:
             continue
         st = p.stat()
+        thumb_path = ensure_video_thumbnail(str(p), base_dir) if generate_thumbs else ""
         items.append(
             MediaItem(
                 path=str(p),
@@ -96,7 +103,7 @@ def scan_clips(base_dir: str, category_filter: str = "All") -> List[MediaItem]:
                 category=category,
                 size_bytes=st.st_size,
                 mtime=st.st_mtime,
-                thumb_path=ensure_video_thumbnail(str(p), base_dir),
+                thumb_path=thumb_path,
             )
         )
     items.sort(key=lambda x: x.mtime, reverse=True)
@@ -176,7 +183,7 @@ def trim_video_lossless(
                 break
             idx += 1
 
-    # Fast stream-copy trim (no re-encode, preserves exact source quality)
+    is_mp4_mov = dst.suffix.lower() in (".mp4", ".mov")
     cmd = [
         ffmpeg_bin,
         "-y",
@@ -187,12 +194,21 @@ def trim_video_lossless(
         "-t", f"{dur:.3f}",
         "-c", "copy",
         "-avoid_negative_ts", "make_zero",
-        "-movflags", "+faststart",
-        str(dst),
     ]
-    res = subprocess.run(cmd, capture_output=True, text=True, **_no_window_kwargs())
+    if is_mp4_mov:
+        cmd += ["-movflags", "+faststart"]
+    cmd.append(str(dst))
+
+    res = subprocess.run(
+        cmd,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=60,
+        **_no_window_kwargs(),
+    )
     if res.returncode != 0 or not dst.is_file() or dst.stat().st_size < 1024:
-        # Clean fallback re-encode if container/keyframe prevents stream copy
         cmd_fb = [
             ffmpeg_bin,
             "-y",
@@ -206,26 +222,42 @@ def trim_video_lossless(
             "-crf", "18",
             "-c:a", "aac",
             "-b:a", "160k",
-            "-movflags", "+faststart",
-            str(dst),
         ]
-        subprocess.run(cmd_fb, capture_output=True, text=True, check=True, **_no_window_kwargs())
+        if is_mp4_mov:
+            cmd_fb += ["-movflags", "+faststart"]
+        cmd_fb.append(str(dst))
+        subprocess.run(
+            cmd_fb,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=180,
+            check=True,
+            **_no_window_kwargs(),
+        )
     return str(dst)
 
 
-def prepare_discord_copy(clip_path: str, max_mb: float = 9.5) -> Tuple[str, bool]:
+def prepare_discord_copy(clip_path: str, max_mb: float = 9.5, cancel_event=None) -> Tuple[str, bool]:
     """Return (ready_file_path, was_compressed) ensuring file is under max_mb for Discord paste."""
     p = Path(clip_path)
     if not p.is_file():
         raise FileNotFoundError(f"Clip not found: {clip_path}")
-    size_mb = p.stat().st_size / (1024.0 * 1024.0)
+    src_st = p.stat()
+    size_mb = src_st.st_size / (1024.0 * 1024.0)
     if size_mb <= max_mb:
         return str(p), False
 
     cache_dir = p.parent / ".discord_copies"
     cache_dir.mkdir(parents=True, exist_ok=True)
     out = cache_dir / f"{p.stem}_discord{int(round(max_mb))}mb.mp4"
-    res = compress_video(str(p), custom_target_mb=max_mb, output_path=str(out))
+    # Instant cache hit if we already compressed this exact clip to this size!
+    if out.is_file() and out.stat().st_mtime >= src_st.st_mtime and out.stat().st_size > 1024:
+        if (out.stat().st_size / (1024.0 * 1024.0)) <= max_mb * 1.04:
+            return str(out), True
+
+    res = compress_video(str(p), custom_target_mb=max_mb, output_path=str(out), cancel_event=cancel_event)
     return res.output_path, True
 
 
@@ -270,8 +302,8 @@ def detect_foreground_category() -> str:
                 if pid.value:
                     proc = psutil.Process(pid.value)
                     name = Path(proc.name()).stem
-                    skip = {"explorer", "Studio-One", "python", "pythonw", "SearchHost", "ShellExperienceHost"}
-                    if name and name not in skip:
+                    skip = {"explorer", "studio-one", "python", "pythonw", "searchhost", "shellexperiencehost"}
+                    if name and name.lower() not in skip:
                         return "".join(c for c in name if c.isalnum() or c in (" ", "_", "-")).strip() or "Desktop"
         except Exception:
             pass
@@ -288,7 +320,12 @@ def set_start_with_windows(enabled: bool) -> Tuple[bool, str]:
         key_path = r"Software\Microsoft\Windows\CurrentVersion\Run"
         with winreg.OpenKey(winreg.HKEY_CURRENT_USER, key_path, 0, winreg.KEY_SET_VALUE) as key:
             if enabled:
-                exe = sys.executable if getattr(sys, "frozen", False) else f'"{sys.executable}" "{Path(__file__).resolve().parents[2] / "main.py"}"'
+                if getattr(sys, "frozen", False):
+                    exe = f'"{sys.executable}"'
+                else:
+                    pyw = Path(sys.executable).with_name("pythonw.exe")
+                    interp = str(pyw) if pyw.is_file() else sys.executable
+                    exe = f'"{interp}" "{Path(__file__).resolve().parents[2] / "main.py"}"'
                 winreg.SetValueEx(key, "StudioOne", 0, winreg.REG_SZ, exe)
             else:
                 try:
@@ -332,6 +369,13 @@ def optimize_performance(set_high_priority: bool = True, close_competing: bool =
     return "  •  ".join(notes) or "Optimized!"
 
 
+def _parse_semver(ver: str) -> Tuple[int, ...]:
+    import re
+
+    nums = [int(m) for m in re.findall(r"\d+", ver.split("-", 1)[0])]
+    return tuple(nums) if nums else (0,)
+
+
 def check_github_updates(repo: str = "hasn215/studio-one", current_version: str = "3.0.0") -> Tuple[bool, str, str]:
     """Check GitHub Releases for a newer version. Returns (has_update, latest_tag, release_url)."""
     url = f"https://api.github.com/repos/{repo}/releases/latest"
@@ -341,8 +385,6 @@ def check_github_updates(repo: str = "hasn215/studio-one", current_version: str 
             data = json.loads(resp.read().decode("utf-8"))
         tag = str(data.get("tag_name", "")).lstrip("v")
         html_url = str(data.get("html_url", f"https://github.com/{repo}/releases"))
-        cur_tuple = tuple(int(x) for x in current_version.lstrip("v").split(".") if x.isdigit())
-        lat_tuple = tuple(int(x) for x in tag.split(".") if x.isdigit())
-        return (lat_tuple > cur_tuple), f"v{tag}" if tag else current_version, html_url
+        return (_parse_semver(tag) > _parse_semver(current_version)), f"v{tag}" if tag else current_version, html_url
     except Exception as exc:
         return False, f"Offline ({exc.__class__.__name__})", f"https://github.com/{repo}/releases"

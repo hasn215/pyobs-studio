@@ -145,12 +145,34 @@ def load_audio_file_pcm(path: str, sample_rate: int = 48000) -> Optional[np.ndar
     if path.lower().endswith(".wav"):
         try:
             with wave.open(path, "rb") as wf:
-                ch = wf.getnchannels()
+                ch = max(1, wf.getnchannels())
+                sw = wf.getsampwidth()
+                sr = wf.getframerate() or sample_rate
                 raw = wf.readframes(wf.getnframes())
-                arr = np.frombuffer(raw, dtype="<i2").astype(np.float32) / 32768.0
+                if sw == 1:
+                    arr = (np.frombuffer(raw, dtype=np.uint8).astype(np.float32) - 128.0) / 128.0
+                elif sw == 2:
+                    arr = np.frombuffer(raw, dtype="<i2").astype(np.float32) / 32768.0
+                elif sw == 4:
+                    arr = np.frombuffer(raw, dtype="<i4").astype(np.float32) / 2147483648.0
+                else:
+                    return None
                 if ch == 1:
-                    return np.stack([arr, arr], axis=1)
-                return arr.reshape(-1, ch)[:, :2]
+                    stereo = np.stack([arr, arr], axis=1)
+                else:
+                    stereo = arr[: (len(arr) // ch) * ch].reshape(-1, ch)[:, :2]
+                if sr != sample_rate and len(stereo) > 1:
+                    new_len = max(1, int(round(len(stereo) * sample_rate / float(sr))))
+                    x_old = np.linspace(0.0, 1.0, len(stereo), dtype=np.float64)
+                    x_new = np.linspace(0.0, 1.0, new_len, dtype=np.float64)
+                    stereo = np.stack(
+                        [
+                            np.interp(x_new, x_old, stereo[:, 0]).astype(np.float32),
+                            np.interp(x_new, x_old, stereo[:, 1]).astype(np.float32),
+                        ],
+                        axis=1,
+                    )
+                return stereo
         except Exception:
             pass
     return None
@@ -159,6 +181,9 @@ def load_audio_file_pcm(path: str, sample_rate: int = 48000) -> Optional[np.ndar
 class SoundboardEngine:
     """Queues and mixes active soundboard pads into the AudioMixer stereo stream."""
 
+    MAX_CACHE_ENTRIES = 32
+    MAX_ACTIVE_VOICES = 12
+
     def __init__(self, sample_rate: int = 48000, channels: int = 2):
         self.sr = sample_rate
         self.channels = channels
@@ -166,35 +191,67 @@ class SoundboardEngine:
         self._cache: Dict[str, np.ndarray] = {}
         self._active: List[Tuple[np.ndarray, int, float]] = []  # (samples, cursor, volume)
 
+    def _enqueue_pcm(self, pcm: np.ndarray, volume: float) -> None:
+        arr = pcm if pcm.dtype == np.float32 else pcm.astype(np.float32)
+        if arr.ndim == 1:
+            arr = arr[:, None]
+        with self._lock:
+            if len(self._active) >= self.MAX_ACTIVE_VOICES:
+                self._active.pop(0)
+            self._active.append((arr, 0, max(0.0, min(1.5, float(volume)))))
+
+    def _put_cache(self, key: str, pcm: np.ndarray) -> None:
+        with self._lock:
+            if len(self._cache) >= self.MAX_CACHE_ENTRIES and key not in self._cache:
+                oldest = next(iter(self._cache))
+                self._cache.pop(oldest, None)
+            self._cache[key] = pcm
+
     def trigger_pad(self, pad: SoundPadConfig) -> bool:
         key = f"file:{pad.file_path}" if pad.file_path else f"builtin:{pad.builtin_sfx}"
-        pcm = self._cache.get(key)
+        with self._lock:
+            pcm = self._cache.get(key)
+
         if pcm is None:
             if pad.file_path and os.path.isfile(pad.file_path):
-                pcm = load_audio_file_pcm(pad.file_path, self.sr)
-            elif pad.builtin_sfx:
+                # Decode external audio file asynchronously so the UI never stalls on FFmpeg
+                vol = float(pad.volume)
+                fpath = pad.file_path
+
+                def _bg_load() -> None:
+                    loaded = load_audio_file_pcm(fpath, self.sr)
+                    if loaded is not None and len(loaded) > 0:
+                        self._put_cache(key, loaded)
+                        self._enqueue_pcm(loaded, vol)
+
+                threading.Thread(target=_bg_load, daemon=True).start()
+                return True
+            if pad.builtin_sfx:
                 pcm = synthesize_builtin_sfx(pad.builtin_sfx, self.sr)
-            if pcm is not None:
-                self._cache[key] = pcm
+                if pcm is not None:
+                    self._put_cache(key, pcm)
 
         if pcm is None or len(pcm) == 0:
             return False
 
-        with self._lock:
-            self._active.append((pcm, 0, max(0.0, min(1.5, float(pad.volume)))))
+        self._enqueue_pcm(pcm, pad.volume)
         return True
 
     def trigger_raw_pcm(self, stereo_pcm: np.ndarray, volume: float = 0.9) -> None:
         if stereo_pcm is None or len(stereo_pcm) == 0:
             return
-        with self._lock:
-            self._active.append((stereo_pcm.astype(np.float32), 0, float(volume)))
+        self._enqueue_pcm(stereo_pcm, volume)
 
     def stop_all(self) -> None:
         with self._lock:
             self._active.clear()
 
+    def has_active(self) -> bool:
+        return bool(self._active)
+
     def read_mix(self, num_frames: int) -> np.ndarray:
+        if not self._active:
+            return np.zeros((num_frames, self.channels), dtype=np.float32)
         out = np.zeros((num_frames, self.channels), dtype=np.float32)
         with self._lock:
             still_playing: List[Tuple[np.ndarray, int, float]] = []
@@ -205,8 +262,11 @@ class SoundboardEngine:
                     seg = samples[cursor : cursor + take]
                     if seg.shape[1] == self.channels:
                         out[:take] += seg * vol
+                    elif seg.shape[1] == 1 and self.channels > 1:
+                        out[:take] += (seg[:, 0:1] * vol)
                     else:
-                        out[:take, 0] += seg[:, 0] * vol
+                        c = min(self.channels, seg.shape[1])
+                        out[:take, :c] += seg[:, :c] * vol
                     if cursor + take < len(samples):
                         still_playing.append((samples, cursor + take, vol))
             self._active = still_playing

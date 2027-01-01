@@ -384,7 +384,7 @@ class BroadcastCanvasWidget(QWidget):
         menu = QMenu(self)
 
         def _add(parent_menu: QMenu, label: str, action_key: str) -> None:
-            act = QAction(label, self)
+            act = QAction(label, menu)
             act.triggered.connect(lambda: self.action_requested.emit(action_key, sel.id))
             parent_menu.addAction(act)
 

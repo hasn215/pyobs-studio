@@ -47,7 +47,9 @@ class _AudioChannelState:
         self._lock = threading.Lock()
         self._chunks: List[np.ndarray] = []
         self._stream = None
-        self._phase: float = 0.0
+        self._capture_sr: int = sample_rate
+        self._phase_l: float = 0.0
+        self._phase_r: float = 0.4
         self.dsp_proc = AudioDSPProcessor(sample_rate, channels)
         self.voice_proc = VoiceChangerProcessor(sample_rate)
         self.meter = MeterReading()
@@ -80,13 +82,14 @@ class _AudioChannelState:
 
             dev_info = sd.query_devices(dev_idx, kind="input")
             in_ch = min(self.channels, max(1, int(dev_info.get("max_input_channels", 1))))
+            default_sr = int(round(float(dev_info.get("default_samplerate", self.sample_rate) or self.sample_rate)))
 
             def _cb(indata, frames, time_info, status):
                 arr = np.array(indata, dtype=np.float32, copy=True)
                 if arr.ndim == 1:
-                    arr = np.stack([arr, arr], axis=1)
-                elif arr.shape[1] == 1 and self.channels == 2:
-                    arr = np.repeat(arr, 2, axis=1)
+                    arr = arr[:, None]
+                if arr.shape[1] == 1 and self.channels > 1:
+                    arr = np.repeat(arr, self.channels, axis=1)
                 elif arr.shape[1] > self.channels:
                     arr = arr[:, : self.channels]
                 with self._lock:
@@ -94,15 +97,35 @@ class _AudioChannelState:
                     if len(self._chunks) > 16:
                         self._chunks = self._chunks[-8:]
 
-            self._stream = sd.InputStream(
-                device=dev_idx,
-                samplerate=self.sample_rate,
-                channels=in_ch,
-                dtype="float32",
-                blocksize=1024,
-                callback=_cb,
-            )
-            self._stream.start()
+            # Try mixer sample rate first, fall back to device native rate (fixes 44.1kHz/16kHz Windows Bluetooth/USB mics)
+            rates_to_try = [self.sample_rate]
+            if default_sr > 0 and default_sr != self.sample_rate:
+                rates_to_try.append(default_sr)
+
+            opened = None
+            opened_sr = self.sample_rate
+            for sr_try in rates_to_try:
+                try:
+                    st = sd.InputStream(
+                        device=dev_idx,
+                        samplerate=sr_try,
+                        channels=in_ch,
+                        dtype="float32",
+                        blocksize=1024,
+                        callback=_cb,
+                    )
+                    st.start()
+                    opened = st
+                    opened_sr = sr_try
+                    break
+                except Exception:
+                    continue
+
+            if opened is None:
+                raise RuntimeError("Could not open input stream at any supported sample rate")
+
+            self._stream = opened
+            self._capture_sr = opened_sr
             self.device_active = True
             self.status_message = str(dev_info.get("name", "Active"))[:28]
         except Exception:
@@ -112,28 +135,67 @@ class _AudioChannelState:
 
     def read_block(self, num_frames: int, voice_cfg: Optional[VoiceChangerConfig] = None) -> np.ndarray:
         now = time.perf_counter()
+
+        # Fast-path silent/inactive channels (skip DSP + Voice Changer CPU work completely!)
+        if self.config.channel_type != "test_tone" and not self.device_active:
+            with self._lock:
+                has_chunks = bool(self._chunks)
+            if not has_chunks:
+                self.meter = MeterReading()
+                return np.zeros((num_frames, self.channels), dtype=np.float32)
+
         raw = np.zeros((num_frames, self.channels), dtype=np.float32)
 
         if self.config.channel_type == "test_tone":
             freq = max(40.0, min(4000.0, float(self.config.frequency)))
-            t = (np.arange(num_frames, dtype=np.float32) + self._phase) / float(self.sample_rate)
-            self._phase = (self._phase + num_frames) % self.sample_rate
-            wave_l = 0.14 * np.sin(2.0 * np.pi * freq * t)
-            wave_r = 0.14 * np.sin(2.0 * np.pi * (freq * 1.003) * t + 0.4)
-            raw[:, 0] = wave_l
+            dphi_l = 2.0 * np.pi * freq / float(self.sample_rate)
+            dphi_r = 2.0 * np.pi * (freq * 1.003) / float(self.sample_rate)
+            steps = np.arange(num_frames, dtype=np.float64)
+            ph_l = self._phase_l + steps * dphi_l
+            ph_r = self._phase_r + steps * dphi_r
+            self._phase_l = float((ph_l[-1] + dphi_l) % (2.0 * np.pi))
+            self._phase_r = float((ph_r[-1] + dphi_r) % (2.0 * np.pi))
+            raw[:, 0] = (0.14 * np.sin(ph_l)).astype(np.float32)
             if self.channels > 1:
-                raw[:, 1] = wave_r
+                raw[:, 1] = (0.14 * np.sin(ph_r)).astype(np.float32)
         else:
+            need_in = (
+                num_frames
+                if self._capture_sr == self.sample_rate
+                else max(2, int(round(num_frames * self._capture_sr / float(self.sample_rate))))
+            )
+            taken: Optional[np.ndarray] = None
             with self._lock:
                 if self._chunks:
-                    joined = np.concatenate(self._chunks, axis=0)
-                    if len(joined) >= num_frames:
-                        raw = joined[:num_frames]
-                        rem = joined[num_frames:]
+                    joined = np.concatenate(self._chunks, axis=0) if len(self._chunks) > 1 else self._chunks[0]
+                    if len(joined) >= need_in:
+                        taken = joined[:need_in]
+                        rem = joined[need_in:]
                         self._chunks = [rem] if len(rem) > 0 else []
                     else:
-                        raw[: len(joined)] = joined
+                        taken = joined
                         self._chunks = []
+            if taken is not None and len(taken) > 0:
+                if self._capture_sr != self.sample_rate and len(taken) > 1:
+                    x_old = np.linspace(0.0, 1.0, len(taken), dtype=np.float64)
+                    x_new = np.linspace(0.0, 1.0, num_frames, dtype=np.float64)
+                    for c in range(min(self.channels, taken.shape[1])):
+                        raw[:, c] = np.interp(x_new, x_old, taken[:, c]).astype(np.float32)
+                else:
+                    n_copy = min(num_frames, len(taken))
+                    raw[:n_copy, : min(self.channels, taken.shape[1])] = taken[:n_copy, : min(self.channels, taken.shape[1])]
+
+        if self.config.muted or self.config.volume <= 0.001:
+            self._peak_hold_l = max(MIN_DB, self._peak_hold_l - 0.6)
+            self._peak_hold_r = max(MIN_DB, self._peak_hold_r - 0.6)
+            self.meter = MeterReading(
+                left_db=MIN_DB,
+                right_db=MIN_DB,
+                peak_left_db=self._peak_hold_l,
+                peak_right_db=self._peak_hold_r,
+                clipping=False,
+            )
+            return np.zeros((num_frames, self.channels), dtype=np.float32)
 
         # Per-channel DSP (Sync offset, High-Pass, 3-Band EQ, Noise Gate, Compressor)
         processed = self.dsp_proc.process(raw, self.config.dsp)
@@ -142,10 +204,8 @@ class _AudioChannelState:
         if voice_cfg is not None and voice_cfg.enabled and self.config.voice_fx_enabled:
             processed = self.voice_proc.process(processed, voice_cfg)
 
-        if self.config.muted or self.config.volume <= 0.001:
-            out = np.zeros_like(processed)
-        else:
-            out = processed * float(self.config.volume)
+        vol = float(self.config.volume)
+        out = processed if abs(vol - 1.0) < 1e-3 else (processed * vol)
 
         rms_l = float(np.sqrt(np.mean(out[:, 0] ** 2)))
         rms_r = float(np.sqrt(np.mean(out[:, 1] ** 2))) if self.channels > 1 else rms_l
@@ -189,6 +249,16 @@ class _AudioChannelState:
         self.device_active = False
 
 
+def _soft_limit(x: np.ndarray, knee: float = 0.85) -> np.ndarray:
+    """Transparent soft-knee limiter: untouched below knee, smooth saturation above."""
+    abs_x = np.abs(x)
+    if float(np.max(abs_x)) <= knee:
+        return x
+    over = np.maximum(0.0, abs_x - knee)
+    limited = knee + (1.0 - knee) * np.tanh(over / max(1e-4, 1.0 - knee))
+    return np.where(abs_x > knee, np.sign(x) * limited, x).astype(np.float32)
+
+
 class AudioMixer:
     """Mixes multiple stereo audio channels + Voice Changer + Soundboard + local monitor playback."""
 
@@ -224,13 +294,23 @@ class AudioMixer:
             return []
         try:
             devices = sd.query_devices()
+            hostapis = sd.query_hostapis()
             result = []
             for idx, d in enumerate(devices):
                 if int(d.get("max_input_channels", 0)) > 0:
+                    api_idx = int(d.get("hostapi", -1))
+                    api_name = ""
+                    if 0 <= api_idx < len(hostapis):
+                        api_name = str(hostapis[api_idx].get("name", ""))
+                    name = str(d.get("name", f"Device {idx}"))
+                    if api_name and api_name.lower() not in name.lower():
+                        display_name = f"{name} ({api_name})"
+                    else:
+                        display_name = name
                     result.append(
                         {
                             "index": idx,
-                            "name": str(d.get("name", f"Device {idx}")),
+                            "name": display_name,
                             "channels": int(d.get("max_input_channels", 1)),
                             "samplerate": int(d.get("default_samplerate", 48000)),
                         }
@@ -256,7 +336,11 @@ class AudioMixer:
                 with self._monitor_lock:
                     if not self._monitor_queue:
                         return
-                    joined = np.concatenate(self._monitor_queue, axis=0)
+                    joined = (
+                        np.concatenate(self._monitor_queue, axis=0)
+                        if len(self._monitor_queue) > 1
+                        else self._monitor_queue[0]
+                    )
                     take = min(frames, len(joined))
                     outdata[:take] = joined[:take, : outdata.shape[1]]
                     rem = joined[take:]
@@ -287,12 +371,15 @@ class AudioMixer:
         return self.soundboard.trigger_pad(pad)
 
     def preview_voice_preset(self, preset: str) -> None:
-        clip = synthesize_voice_preview_clip(preset, sample_rate=self.sample_rate, duration_sec=1.35)
-        self.soundboard.trigger_raw_pcm(clip, volume=0.9)
+        def _bg() -> None:
+            clip = synthesize_voice_preview_clip(preset, sample_rate=self.sample_rate, duration_sec=1.35)
+            self.soundboard.trigger_raw_pcm(clip, volume=0.9)
+
+        threading.Thread(target=_bg, daemon=True).start()
 
     def sync_channels(self, channels_cfg: List[AudioChannelConfig]) -> None:
         with self._lock:
-            self._configs = channels_cfg
+            self._configs = list(channels_cfg)
             valid_ids = {c.id for c in channels_cfg}
             for cid in list(self._states.keys()):
                 if cid not in valid_ids:
@@ -321,58 +408,63 @@ class AudioMixer:
                 self._pcm_callbacks.remove(cb)
 
     def get_meter(self, channel_id: str) -> MeterReading:
-        with self._lock:
-            st = self._states.get(channel_id)
-            return st.meter if st is not None else MeterReading()
+        # Lock-free snapshot read so UI meter ticks never wait on audio DSP
+        st = self._states.get(channel_id)
+        return st.meter if st is not None else MeterReading()
 
     def get_channel_status(self, channel_id: str) -> str:
-        with self._lock:
-            st = self._states.get(channel_id)
-            return st.status_message if st is not None else ""
+        st = self._states.get(channel_id)
+        return st.status_message if st is not None else ""
 
     def get_master_meter(self) -> MeterReading:
-        with self._lock:
-            return self._master_meter
+        return self._master_meter
 
     def mix_block(self, num_frames: Optional[int] = None) -> Tuple[np.ndarray, bytes]:
         n = num_frames or self._block_frames
         mix = np.zeros((n, self.num_channels), dtype=np.float32)
-        monitor_buf = np.zeros((n, self.num_channels), dtype=np.float32)
-        has_monitor = False
+        monitor_buf: Optional[np.ndarray] = None
 
+        # Snapshot active channel states under microsecond lock so DSP/VoiceFX runs completely lock-free!
         with self._lock:
-            for cfg in self._configs:
-                st = self._states.get(cfg.id)
-                if st is not None:
-                    blk = st.read_block(n, self.voice_changer)
-                    mix += blk
-                    if cfg.monitoring or (self.voice_changer.hear_myself and cfg.voice_fx_enabled):
-                        monitor_buf += blk
-                        has_monitor = True
-
-            # Mix soundboard clips into live stream + local preview
-            sfx = self.soundboard.read_mix(n)
-            if np.any(sfx):
-                mix += sfx
-                monitor_buf += sfx
-                has_monitor = True
-
-            mix = np.tanh(mix)
-            rms_l = float(np.sqrt(np.mean(mix[:, 0] ** 2)))
-            rms_r = float(np.sqrt(np.mean(mix[:, 1] ** 2))) if self.num_channels > 1 else rms_l
-            peak_l = float(np.max(np.abs(mix[:, 0])))
-            peak_r = float(np.max(np.abs(mix[:, 1]))) if self.num_channels > 1 else peak_l
-            self._master_meter = MeterReading(
-                left_db=linear_to_db(rms_l * 1.414),
-                right_db=linear_to_db(rms_r * 1.414),
-                peak_left_db=linear_to_db(peak_l),
-                peak_right_db=linear_to_db(peak_r),
-                clipping=(peak_l >= 0.98 or peak_r >= 0.98),
-            )
+            pairs = [(cfg, self._states.get(cfg.id)) for cfg in self._configs]
             callbacks = list(self._pcm_callbacks)
 
-        if has_monitor and self._running:
-            self._push_monitor(np.tanh(monitor_buf))
+        vc_cfg = self.voice_changer
+        for cfg, st in pairs:
+            if st is None:
+                continue
+            blk = st.read_block(n, vc_cfg)
+            mix += blk
+            if cfg.monitoring or (vc_cfg.hear_myself and cfg.voice_fx_enabled):
+                if monitor_buf is None:
+                    monitor_buf = blk.copy()
+                else:
+                    monitor_buf += blk
+
+        # Fast-skip soundboard allocation when no SFX pads are playing
+        if self.soundboard.has_active():
+            sfx = self.soundboard.read_mix(n)
+            mix += sfx
+            if monitor_buf is None:
+                monitor_buf = sfx.copy()
+            else:
+                monitor_buf += sfx
+
+        mix = _soft_limit(mix)
+        rms_l = float(np.sqrt(np.mean(mix[:, 0] ** 2)))
+        rms_r = float(np.sqrt(np.mean(mix[:, 1] ** 2))) if self.num_channels > 1 else rms_l
+        peak_l = float(np.max(np.abs(mix[:, 0])))
+        peak_r = float(np.max(np.abs(mix[:, 1]))) if self.num_channels > 1 else peak_l
+        self._master_meter = MeterReading(
+            left_db=linear_to_db(rms_l * 1.414),
+            right_db=linear_to_db(rms_r * 1.414),
+            peak_left_db=linear_to_db(peak_l),
+            peak_right_db=linear_to_db(peak_r),
+            clipping=(peak_l >= 0.98 or peak_r >= 0.98),
+        )
+
+        if monitor_buf is not None and self._running:
+            self._push_monitor(_soft_limit(monitor_buf))
 
         pcm_i16 = np.clip(mix * 32767.0, -32768, 32767).astype("<i2")
         pcm_bytes = pcm_i16.tobytes()
@@ -393,29 +485,51 @@ class AudioMixer:
 
     def stop(self) -> None:
         self._running = False
+        self.soundboard.stop_all()
         if self._thread is not None and self._thread.is_alive():
             self._thread.join(timeout=1.0)
-        if self._out_stream is not None:
+        with self._monitor_lock:
+            self._monitor_queue.clear()
+            stream = self._out_stream
+            self._out_stream = None
+        if stream is not None:
             try:
-                self._out_stream.stop()
-                self._out_stream.close()
+                stream.stop()
+                stream.close()
             except Exception:
                 pass
-            self._out_stream = None
         with self._lock:
             for st in self._states.values():
                 st.close()
             self._states.clear()
 
     def _loop(self) -> None:
-        block_dur = self._block_frames / float(self.sample_rate)
-        next_tick = time.perf_counter()
-        while self._running:
-            self.mix_block(self._block_frames)
-            next_tick += block_dur
-            now = time.perf_counter()
-            if next_tick < now - block_dur * 2:
-                next_tick = now
-            delay = next_tick - now
-            if delay > 0:
-                time.sleep(delay)
+        import os as _os
+
+        winmm = None
+        if _os.name == "nt":
+            try:
+                import ctypes
+
+                winmm = ctypes.windll.winmm
+                winmm.timeBeginPeriod(1)
+            except Exception:
+                winmm = None
+        try:
+            block_dur = self._block_frames / float(self.sample_rate)
+            next_tick = time.perf_counter()
+            while self._running:
+                self.mix_block(self._block_frames)
+                next_tick += block_dur
+                now = time.perf_counter()
+                if next_tick < now - block_dur * 2:
+                    next_tick = now
+                delay = next_tick - now
+                if delay > 0:
+                    time.sleep(delay)
+        finally:
+            if winmm is not None:
+                try:
+                    winmm.timeEndPeriod(1)
+                except Exception:
+                    pass

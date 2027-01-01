@@ -157,8 +157,12 @@ class ReplayBuffer:
             stamp = datetime.now().strftime("replay_%Y-%m-%d_%H-%M-%S")
             out_path = os.path.join(out_dir, f"{stamp}.mp4")
 
-        elapsed = max(0.25, v_snap[-1][0] - v_snap[0][0])
+        t_start, t_end = v_snap[0][0], v_snap[-1][0]
+        elapsed = max(0.25, t_end - t_start)
         actual_fps = max(5, min(60, int(round(len(v_snap) / elapsed))))
+
+        # Align audio chunks tightly to video timestamp window for crisp lip-sync
+        a_aligned = [pcm for ts, pcm in a_snap if (t_start - 0.1) <= ts <= (t_end + 0.1)]
 
         first = cv2.imdecode(np.frombuffer(v_snap[0][1], dtype=np.uint8), cv2.IMREAD_COLOR)
         if first is None:
@@ -183,24 +187,24 @@ class ReplayBuffer:
         )
         pipe.start()
 
-        # Feed audio & video chunks concurrently so FFmpeg muxes cleanly without blocking
-        def _feed_audio():
-            if a_snap:
-                for _, pcm in a_snap:
+        def _feed_audio() -> None:
+            if a_aligned:
+                for pcm in a_aligned:
                     pipe.push_audio_pcm(pcm)
             else:
-                # Generate matching silence if audio buffer empty
                 n_bytes = int(elapsed * audio.sample_rate * audio.channels * 2)
                 pipe.push_audio_pcm(bytes(n_bytes))
 
         a_thr = threading.Thread(target=_feed_audio, daemon=True)
         a_thr.start()
-
-        for _, jpg_bytes in v_snap:
-            frm = cv2.imdecode(np.frombuffer(jpg_bytes, dtype=np.uint8), cv2.IMREAD_COLOR)
-            if frm is not None:
-                pipe.push_video_frame(frm)
-
-        a_thr.join(timeout=5.0)
-        pipe.stop()
+        try:
+            for _, jpg_bytes in v_snap:
+                frm = cv2.imdecode(np.frombuffer(jpg_bytes, dtype=np.uint8), cv2.IMREAD_COLOR)
+                if frm is not None:
+                    pipe.push_video_frame(frm)
+            a_thr.join(timeout=15.0)
+        finally:
+            rc = pipe.stop(timeout=15.0)
+        if rc != 0 and pipe.last_error:
+            raise RuntimeError(f"Replay save failed: {pipe.last_error}")
         return out_path

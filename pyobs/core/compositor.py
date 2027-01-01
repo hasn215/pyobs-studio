@@ -49,13 +49,20 @@ def alpha_blit(canvas_bgr: np.ndarray, src_frame: np.ndarray, x: int, y: int, op
     alpha_u8 = roi_src[:, :, 3]
 
     # Fast path when fully opaque BGRA
-    if op >= 0.999 and alpha_u8.min() == 255:
+    if op >= 0.999 and int(alpha_u8.min()) == 255:
         canvas_bgr[dy1:dy2, dx1:dx2] = roi_src[:, :, :3]
         return
 
-    alpha = (alpha_u8.astype(np.float32) * (op / 255.0))[:, :, None]
-    blended = roi_src[:, :, :3].astype(np.float32) * alpha + roi_dst.astype(np.float32) * (1.0 - alpha)
-    canvas_bgr[dy1:dy2, dx1:dx2] = np.clip(blended, 0, 255).astype(np.uint8)
+    # Fixed-point uint16 alpha blend (avoids ~25 MB float32 allocations per 1080p layer!)
+    if op >= 0.999:
+        a = alpha_u8.astype(np.uint16)[:, :, None]
+    else:
+        op_u16 = int(round(op * 255.0))
+        a = ((alpha_u8.astype(np.uint16) * op_u16 + 127) // 255)[:, :, None]
+    inv_a = 255 - a
+    canvas_bgr[dy1:dy2, dx1:dx2] = (
+        (roi_src[:, :, :3].astype(np.uint16) * a + roi_dst.astype(np.uint16) * inv_a + 127) // 255
+    ).astype(np.uint8)
 
 
 def rotate_bgra(frame_bgra: np.ndarray, angle_deg: float) -> Tuple[np.ndarray, int, int]:
@@ -327,18 +334,36 @@ class SceneCompositor:
         self.close_all_sources()
 
     def _run_loop(self) -> None:
-        next_tick = time.perf_counter()
-        while self._running:
-            fps = max(5, min(120, int(self.project.video.fps)))
-            interval = 1.0 / fps
-            self.render_tick()
-            next_tick += interval
-            now = time.perf_counter()
-            if next_tick < now - interval:
-                next_tick = now
-            delay = next_tick - now
-            if delay > 0:
-                time.sleep(delay)
+        import os as _os
+
+        winmm = None
+        if _os.name == "nt":
+            try:
+                import ctypes
+
+                winmm = ctypes.windll.winmm
+                winmm.timeBeginPeriod(1)
+            except Exception:
+                winmm = None
+        try:
+            next_tick = time.perf_counter()
+            while self._running:
+                fps = max(5, min(240, int(self.project.video.fps)))
+                interval = 1.0 / fps
+                self.render_tick()
+                next_tick += interval
+                now = time.perf_counter()
+                if next_tick < now - interval:
+                    next_tick = now
+                delay = next_tick - now
+                if delay > 0:
+                    time.sleep(delay)
+        finally:
+            if winmm is not None:
+                try:
+                    winmm.timeEndPeriod(1)
+                except Exception:
+                    pass
 
     def get_latest_frames(self) -> Tuple[Optional[np.ndarray], Optional[np.ndarray]]:
         with self._frame_lock:

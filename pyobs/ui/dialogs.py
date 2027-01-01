@@ -562,11 +562,27 @@ class FiltersDialog(QDialog):
         if filtered.shape[1] != w or filtered.shape[0] != h:
             filtered = cv2.resize(filtered, (w, h), interpolation=cv2.INTER_AREA)
 
-        alpha = (filtered[:, :, 3:4].astype(np.float32)) / 255.0
-        comp_bgr = filtered[:, :, :3].astype(np.float32) * alpha + self._checker.astype(np.float32) * (1.0 - alpha)
-        rgb = np.ascontiguousarray(cv2.cvtColor(np.clip(comp_bgr, 0, 255).astype(np.uint8), cv2.COLOR_BGR2RGB))
-        qimg = QImage(rgb.data, w, h, w * 3, QImage.Format.Format_RGB888)
-        self.preview_lbl.setPixmap(QPixmap.fromImage(qimg))
+        if filtered.ndim == 3 and filtered.shape[2] == 4:
+            a = filtered[:, :, 3:4].astype(np.uint16)
+            comp = ((filtered[:, :, :3].astype(np.uint16) * a
+                     + self._checker.astype(np.uint16) * (255 - a)) // 255).astype(np.uint8)
+        elif filtered.ndim == 2:
+            comp = cv2.cvtColor(filtered, cv2.COLOR_GRAY2BGR)
+        else:
+            comp = filtered[:, :, :3]
+        comp = np.ascontiguousarray(comp)
+        qimg = QImage(comp.data, w, h, w * 3, QImage.Format.Format_BGR888)
+        self.preview_lbl.setPixmap(QPixmap.fromImage(qimg.copy()))
+
+    def done(self, r: int) -> None:  # noqa: D401 - stop preview on any close path (Esc, X, OK)
+        try:
+            self._timer.stop()
+            backend = getattr(self, "_preview_backend", None)
+            if backend is not None and hasattr(backend, "close"):
+                backend.close()
+        except Exception:
+            pass
+        super().done(r)
 
     def _rebuild_list(self, select_row: int = 0) -> None:
         self.filter_list.blockSignals(True)

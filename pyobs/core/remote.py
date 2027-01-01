@@ -90,17 +90,37 @@ async function refresh() {
     document.getElementById('btn-rec').className = s.is_recording ? 'danger' : '';
     document.getElementById('btn-stream').className = s.is_streaming ? 'success' : '';
 
-    document.getElementById('scenes').innerHTML = s.scenes.map(sc =>
-      `<button class="${sc.active ? 'active' : ''}" onclick="act('select_scene',{id:'${sc.id}'})">${sc.name}</button>`
-    ).join('');
+    function buildBtns(containerId, items, makeBtn) {
+      const el = document.getElementById(containerId);
+      el.textContent = '';
+      for (const item of items) {
+        el.appendChild(makeBtn(item));
+      }
+    }
 
-    document.getElementById('voices').innerHTML = s.voices.map(v =>
-      `<button class="${v.active ? 'accent' : ''}" onclick="act('set_voice',{preset:'${v.id}'})">${v.emoji} ${v.short}</button>`
-    ).join('');
+    buildBtns('scenes', s.scenes || [], sc => {
+      const b = document.createElement('button');
+      if (sc.active) b.className = 'active';
+      b.textContent = sc.name;
+      b.addEventListener('click', () => act('select_scene', {id: sc.id}));
+      return b;
+    });
 
-    document.getElementById('pads').innerHTML = s.pads.map(p =>
-      `<button style="border-left:4px solid ${p.color}" onclick="act('trigger_pad',{id:'${p.id}'})">🔊 ${p.name}</button>`
-    ).join('');
+    buildBtns('voices', s.voices || [], v => {
+      const b = document.createElement('button');
+      if (v.active) b.className = 'accent';
+      b.textContent = `${v.emoji} ${v.short}`;
+      b.addEventListener('click', () => act('set_voice', {preset: v.id}));
+      return b;
+    });
+
+    buildBtns('pads', s.pads || [], p => {
+      const b = document.createElement('button');
+      b.style.borderLeft = `4px solid ${p.color || '#f97316'}`;
+      b.textContent = `🔊 ${p.name}`;
+      b.addEventListener('click', () => act('trigger_pad', {id: p.id}));
+      return b;
+    });
   } catch (e) {}
 }
 refresh();
@@ -113,11 +133,9 @@ setInterval(refresh, 1500);
 
 def get_local_ip() -> str:
     try:
-        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        s.connect(("8.8.8.8", 80))
-        ip = s.getsockname()[0]
-        s.close()
-        return ip
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+            s.connect(("8.8.8.8", 80))
+            return s.getsockname()[0]
     except Exception:
         return "127.0.0.1"
 
@@ -177,21 +195,27 @@ class RemoteDeckServer:
 
             def do_POST(self):
                 if self.path == "/api/action":
-                    length = int(self.headers.get("Content-Length", "0"))
-                    raw = self.rfile.read(length) if length > 0 else b"{}"
                     try:
+                        length = int(self.headers.get("Content-Length", "0"))
+                        if length < 0 or length > 65536:
+                            raise ValueError("Payload too large")
+                        raw = self.rfile.read(length) if length > 0 else b"{}"
                         data = json.loads(raw.decode("utf-8"))
                         action = str(data.get("action", ""))
                         if action:
                             dispatch_fn(action, data)
+                        resp = b'{"ok":true}'
                         self.send_response(200)
                         self.send_header("Content-Type", "application/json")
+                        self.send_header("Content-Length", str(len(resp)))
                         self.end_headers()
-                        self.wfile.write(b'{"ok":true}')
+                        self.wfile.write(resp)
                     except Exception as exc:
+                        err_body = str(exc).encode("utf-8")
                         self.send_response(400)
+                        self.send_header("Content-Length", str(len(err_body)))
                         self.end_headers()
-                        self.wfile.write(str(exc).encode("utf-8"))
+                        self.wfile.write(err_body)
                 else:
                     self.send_response(404)
                     self.end_headers()

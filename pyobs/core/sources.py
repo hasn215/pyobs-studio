@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import functools
 import os
 import threading
 import time
@@ -36,6 +37,7 @@ def _sharp_resize(frame: np.ndarray, target_w: int, target_h: int) -> np.ndarray
     return cv2.resize(frame, (target_w, target_h), interpolation=interp)
 
 
+@functools.lru_cache(maxsize=64)
 def _find_font(size: int, bold: bool = False) -> ImageFont.FreeTypeFont | ImageFont.ImageFont:
     candidates = (
         [
@@ -386,49 +388,50 @@ class TickerSource(BaseSource):
         acc_bgr = parse_hex_color_bgr(str(s.get("accent_color", "#38bdf8")))
         badge = str(s.get("badge_text", "LIVE")).strip()
 
-        frame = np.zeros((h, w, 4), dtype=np.uint8)
-        frame[:, :, :3] = bg_bgr
-        frame[:, :, 3] = bg_alpha
-        # Accent top hairline
-        frame[:3, :, :3] = acc_bgr
-        frame[:3, :, 3] = 255
-
         strip = self._build_text_strip(h)
         sw = strip.shape[1]
-        t = time.perf_counter() - self._start_ts
-        offset = int((t * speed) % sw)
-
-        # Tile scrolling text across ticker area
         badge_w = min(w // 3, max(90, len(badge) * 20 + 36)) if badge else 0
         scroll_w = max(1, w - badge_w)
-        tiled = np.concatenate([strip, strip, strip], axis=1)
-        while tiled.shape[1] < scroll_w + sw:
-            tiled = np.concatenate([tiled, strip], axis=1)
-        seg = tiled[:, offset : offset + scroll_w]
 
-        # Alpha-blend text onto ticker bar
-        ta = (seg[:, :, 3:4].astype(np.float32)) / 255.0
-        dst = frame[:, badge_w : badge_w + scroll_w, :3].astype(np.float32)
-        frame[:, badge_w : badge_w + scroll_w, :3] = np.clip(
-            seg[:, :, :3].astype(np.float32) * ta + dst * (1.0 - ta), 0, 255
-        ).astype(np.uint8)
-        frame[:, badge_w : badge_w + scroll_w, 3] = np.maximum(
-            frame[:, badge_w : badge_w + scroll_w, 3], seg[:, :, 3]
-        )
+        tile_key = (self._strip_key, w, h, bg_bgr, acc_bgr, bg_alpha, badge_w)
+        if getattr(self, "_tile_key", None) != tile_key:
+            reps = max(3, (scroll_w + sw) // max(1, sw) + 2)
+            tiled_txt = np.tile(strip, (1, reps, 1))
+            bg_bar = np.empty((h, tiled_txt.shape[1], 4), dtype=np.uint8)
+            bg_bar[:, :, :3] = bg_bgr
+            bg_bar[:, :, 3] = bg_alpha
+            bg_bar[:3, :, :3] = acc_bgr
+            bg_bar[:3, :, 3] = 255
+            ta = tiled_txt[:, :, 3:4].astype(np.uint16)
+            inv_ta = 255 - ta
+            bg_bar[:, :, :3] = (
+                (tiled_txt[:, :, :3].astype(np.uint16) * ta + bg_bar[:, :, :3].astype(np.uint16) * inv_ta + 127) // 255
+            ).astype(np.uint8)
+            bg_bar[:, :, 3] = np.maximum(bg_bar[:, :, 3], tiled_txt[:, :, 3])
+            self._tiled_bar = bg_bar
 
-        # Draw left LIVE badge block
-        if badge_w > 0:
-            frame[:, :badge_w, :3] = acc_bgr
-            frame[:, :badge_w, 3] = 255
-            rgba = cv2.cvtColor(frame[:, :badge_w], cv2.COLOR_BGRA2RGBA)
-            pimg = Image.fromarray(rgba, mode="RGBA")
-            pdraw = ImageDraw.Draw(pimg)
-            bfont = _find_font(max(14, int(h * 0.42)), bold=True)
-            bb = pdraw.textbbox((0, 0), badge, font=bfont)
-            bw, bh = bb[2] - bb[0], bb[3] - bb[1]
-            pdraw.text(((badge_w - bw) // 2, (h - bh) // 2 - bb[1]), badge, font=bfont, fill=(10, 14, 24, 255))
-            frame[:, :badge_w] = cv2.cvtColor(np.array(pimg), cv2.COLOR_RGBA2BGRA)
+            if badge_w > 0:
+                badge_arr = np.empty((h, badge_w, 4), dtype=np.uint8)
+                badge_arr[:, :, :3] = acc_bgr
+                badge_arr[:, :, 3] = 255
+                rgba = cv2.cvtColor(badge_arr, cv2.COLOR_BGRA2RGBA)
+                pimg = Image.fromarray(rgba, mode="RGBA")
+                pdraw = ImageDraw.Draw(pimg)
+                bfont = _find_font(max(14, int(h * 0.42)), bold=True)
+                bb = pdraw.textbbox((0, 0), badge, font=bfont)
+                bw, bh = bb[2] - bb[0], bb[3] - bb[1]
+                pdraw.text(((badge_w - bw) // 2, (h - bh) // 2 - bb[1]), badge, font=bfont, fill=(10, 14, 24, 255))
+                self._badge_img = cv2.cvtColor(np.array(pimg), cv2.COLOR_RGBA2BGRA)
+            else:
+                self._badge_img = None
+            self._tile_key = tile_key
 
+        t = time.perf_counter() - self._start_ts
+        offset = int((t * speed) % sw)
+        frame = np.empty((h, w, 4), dtype=np.uint8)
+        if badge_w > 0 and self._badge_img is not None:
+            frame[:, :badge_w] = self._badge_img
+        frame[:, badge_w : badge_w + scroll_w] = self._tiled_bar[:, offset : offset + scroll_w]
         return frame
 
 
@@ -489,6 +492,14 @@ class SlideshowSource(BaseSource):
             return _make_placeholder_card(w, h, "Slideshow Error", os.path.basename(path))
 
 
+def _create_mss():
+    """Create an MSS instance cleanly without mss 10.x deprecation warnings."""
+    if mss is None:
+        return None
+    cls = getattr(mss, "MSS", None)
+    return cls() if cls is not None else mss.mss()
+
+
 class ScreenCaptureSource(BaseSource):
     """High-FPS, razor-sharp desktop monitor capture using mss + INTER_AREA scaling."""
 
@@ -496,7 +507,13 @@ class ScreenCaptureSource(BaseSource):
         super().__init__(config)
         self._lock = threading.Lock()
         self._latest_bgra: Optional[np.ndarray] = None
+        self._frame_seq: int = 0
         self._error: Optional[str] = None
+        self._last_access_time: float = time.perf_counter()
+        self._scaled_cache_key: Optional[Tuple[int, int, int, bool]] = None
+        self._scaled_cache: Optional[np.ndarray] = None
+        self._placeholder_key: Optional[Tuple[int, int, str]] = None
+        self._placeholder_frame: Optional[np.ndarray] = None
         self._stop_event = threading.Event()
         self._thread = threading.Thread(target=self._capture_loop, daemon=True)
         self._thread.start()
@@ -506,7 +523,7 @@ class ScreenCaptureSource(BaseSource):
         if mss is None:
             return []
         try:
-            with mss.mss() as sct:
+            with _create_mss() as sct:
                 return [
                     {
                         "index": i,
@@ -527,38 +544,52 @@ class ScreenCaptureSource(BaseSource):
 
         sct = None
         try:
-            sct = mss.mss()
+            sct = _create_mss()
         except Exception as exc:
             self._error = f"Display unavailable ({exc.__class__.__name__})"
             return
 
+        cached_monitors: List[Dict[str, Any]] = []
+        last_mon_refresh = 0.0
+
         try:
             while not self._stop_event.is_set():
                 t0 = time.perf_counter()
-                mon_idx = int(self.config.settings.get("monitor_index", 1))
-                monitors = sct.monitors
-                if not monitors:
-                    self._error = "No monitors detected"
-                    time.sleep(0.5)
+                if (t0 - self._last_access_time) > 0.8 and self._frame_seq > 0:
+                    self._stop_event.wait(0.1)
                     continue
-                idx = max(0, min(mon_idx, len(monitors) - 1))
+
+                if not cached_monitors or (t0 - last_mon_refresh) > 2.0:
+                    cached_monitors = list(sct.monitors)
+                    last_mon_refresh = t0
+                if not cached_monitors:
+                    self._error = "No monitors detected"
+                    self._stop_event.wait(0.5)
+                    continue
+
+                mon_idx = int(self.config.settings.get("monitor_index", 1))
+                idx = max(0, min(mon_idx, len(cached_monitors) - 1))
                 try:
-                    raw = sct.grab(monitors[idx])
+                    raw = sct.grab(cached_monitors[idx])
                     arr = np.asarray(raw, dtype=np.uint8)
-                    if arr.ndim == 3 and arr.shape[2] >= 3:
-                        # Store contiguous 3-channel BGR (25% less bandwidth than BGRA)
-                        bgr = np.ascontiguousarray(arr[:, :, :3])
-                        with self._lock:
-                            self._latest_bgra = bgr
-                            self._error = None
+                    if arr.ndim == 3 and arr.shape[2] == 4:
+                        bgr = cv2.cvtColor(arr, cv2.COLOR_BGRA2BGR)
+                    elif arr.ndim == 3 and arr.shape[2] == 3:
+                        bgr = np.ascontiguousarray(arr)
+                    else:
+                        continue
+                    with self._lock:
+                        self._latest_bgra = bgr
+                        self._frame_seq += 1
+                        self._error = None
                 except Exception as exc:
+                    cached_monitors = []
                     with self._lock:
                         self._error = f"Capture failed: {exc}"
-                    time.sleep(0.25)
+                    self._stop_event.wait(0.25)
                     continue
 
                 elapsed = time.perf_counter() - t0
-                # Capture up to 60 Hz for smooth desktop & gameplay sharing
                 sleep_time = max(0.002, (1.0 / 60.0) - elapsed)
                 self._stop_event.wait(sleep_time)
         finally:
@@ -570,26 +601,32 @@ class ScreenCaptureSource(BaseSource):
     def get_frame(self, target_w: int, target_h: int) -> Optional[np.ndarray]:
         w = max(2, int(target_w))
         h = max(2, int(target_h))
+        self._last_access_time = time.perf_counter()
         with self._lock:
             frame = self._latest_bgra
+            seq = self._frame_seq
             err = self._error
         if frame is None:
-            return _make_placeholder_card(w, h, "Screen Capture", err or "Initializing monitor capture...")
+            msg = err or "Initializing monitor capture..."
+            pkey = (w, h, msg)
+            if self._placeholder_key != pkey or self._placeholder_frame is None:
+                self._placeholder_key = pkey
+                self._placeholder_frame = _make_placeholder_card(w, h, "Screen Capture", msg)
+            return self._placeholder_frame
         sharpen = bool(self.config.settings.get("sharpen_text", True))
-        cache_key = (id(frame), w, h, sharpen)
-        if getattr(self, "_scaled_cache_key", None) == cache_key and getattr(self, "_scaled_cache", None) is not None:
+        cache_key = (seq, w, h, sharpen)
+        if self._scaled_cache_key == cache_key and self._scaled_cache is not None:
             return self._scaled_cache
         scaled = _sharp_resize(frame, w, h)
-        # Subtle text crispness enhancement when downscaling desktop captures
         if sharpen and (frame.shape[1] != w or frame.shape[0] != h):
             bgr = scaled[:, :, :3]
             blur = cv2.GaussianBlur(bgr, (0, 0), 1.0)
             if scaled.shape[2] == 3:
-                out = cv2.addWeighted(bgr, 1.28, blur, -0.28, 0)
+                scaled = cv2.addWeighted(bgr, 1.28, blur, -0.28, 0)
             else:
                 out = scaled.copy()
                 out[:, :, :3] = cv2.addWeighted(bgr, 1.28, blur, -0.28, 0)
-            scaled = out
+                scaled = out
         self._scaled_cache_key = cache_key
         self._scaled_cache = scaled
         return scaled
@@ -598,7 +635,17 @@ class ScreenCaptureSource(BaseSource):
         super().close()
         self._stop_event.set()
         if self._thread.is_alive():
-            self._thread.join(timeout=0.5)
+            self._thread.join(timeout=0.8)
+
+
+def _open_camera_capture(dev_idx: int) -> cv2.VideoCapture:
+    """Prefer DirectShow on Windows to avoid 10-30s MSMF open/close stalls."""
+    if os.name == "nt":
+        cap = cv2.VideoCapture(dev_idx, cv2.CAP_DSHOW)
+        if cap.isOpened():
+            return cap
+        cap.release()
+    return cv2.VideoCapture(dev_idx)
 
 
 class WebcamSource(BaseSource):
@@ -606,10 +653,14 @@ class WebcamSource(BaseSource):
         super().__init__(config)
         self._lock = threading.Lock()
         self._latest_bgra: Optional[np.ndarray] = None
+        self._frame_seq: int = 0
         self._error: Optional[str] = None
         self._current_device: Optional[int] = None
+        self._current_props: Tuple[int, int, int] = (0, 0, 0)
         self._scaled_cache_key: Optional[Tuple[int, int, int]] = None
         self._scaled_cache: Optional[np.ndarray] = None
+        self._placeholder_key: Optional[Tuple[int, int, str]] = None
+        self._placeholder_frame: Optional[np.ndarray] = None
         self._stop_event = threading.Event()
         self._thread = threading.Thread(target=self._capture_loop, daemon=True)
         self._thread.start()
@@ -618,10 +669,13 @@ class WebcamSource(BaseSource):
     def list_cameras(max_index: int = 5) -> List[int]:
         found = []
         for idx in range(max_index):
-            cap = cv2.VideoCapture(idx)
-            if cap is not None and cap.isOpened():
-                found.append(idx)
-                cap.release()
+            cap = _open_camera_capture(idx)
+            try:
+                if cap is not None and cap.isOpened():
+                    found.append(idx)
+            finally:
+                if cap is not None:
+                    cap.release()
         return found
 
     def _capture_loop(self) -> None:
@@ -629,16 +683,18 @@ class WebcamSource(BaseSource):
         try:
             while not self._stop_event.is_set():
                 dev_idx = int(self.config.settings.get("device_index", 0))
+                req_w = int(self.config.settings.get("width", 1920))
+                req_h = int(self.config.settings.get("height", 1080))
+                req_fps = int(self.config.settings.get("fps", 30))
+                props = (req_w, req_h, req_fps)
+
                 if cap is None or self._current_device != dev_idx:
                     if cap is not None:
                         cap.release()
-                    cap = cv2.VideoCapture(dev_idx)
+                    cap = _open_camera_capture(dev_idx)
                     self._current_device = dev_idx
-                    if cap.isOpened():
-                        cap.set(cv2.CAP_PROP_FRAME_WIDTH, int(self.config.settings.get("width", 1920)))
-                        cap.set(cv2.CAP_PROP_FRAME_HEIGHT, int(self.config.settings.get("height", 1080)))
-                        cap.set(cv2.CAP_PROP_FPS, int(self.config.settings.get("fps", 30)))
-                    else:
+                    self._current_props = (0, 0, 0)
+                    if not cap.isOpened():
                         with self._lock:
                             self._error = f"Camera {dev_idx} not available"
                             self._latest_bgra = None
@@ -647,10 +703,17 @@ class WebcamSource(BaseSource):
                         self._stop_event.wait(1.0)
                         continue
 
+                if props != self._current_props:
+                    cap.set(cv2.CAP_PROP_FRAME_WIDTH, req_w)
+                    cap.set(cv2.CAP_PROP_FRAME_HEIGHT, req_h)
+                    cap.set(cv2.CAP_PROP_FPS, req_fps)
+                    self._current_props = props
+
                 ok, bgr = cap.read()
                 if ok and bgr is not None:
                     with self._lock:
                         self._latest_bgra = bgr
+                        self._frame_seq += 1
                         self._error = None
                 else:
                     with self._lock:
@@ -665,10 +728,16 @@ class WebcamSource(BaseSource):
         h = max(2, int(target_h))
         with self._lock:
             frame = self._latest_bgra
+            seq = self._frame_seq
             err = self._error
         if frame is None:
-            return _make_placeholder_card(w, h, "Webcam Offline", err or "Opening camera device...", accent_bgr=(90, 90, 230))
-        cache_key = (id(frame), w, h)
+            msg = err or "Opening camera device..."
+            pkey = (w, h, msg)
+            if self._placeholder_key != pkey or self._placeholder_frame is None:
+                self._placeholder_key = pkey
+                self._placeholder_frame = _make_placeholder_card(w, h, "Webcam Offline", msg, accent_bgr=(90, 90, 230))
+            return self._placeholder_frame
+        cache_key = (seq, w, h)
         if self._scaled_cache_key == cache_key and self._scaled_cache is not None:
             return self._scaled_cache
         if frame.shape[1] == w and frame.shape[0] == h:
@@ -683,7 +752,7 @@ class WebcamSource(BaseSource):
         super().close()
         self._stop_event.set()
         if self._thread.is_alive():
-            self._thread.join(timeout=0.5)
+            self._thread.join(timeout=1.2)
 
 
 class MediaSource(BaseSource):
@@ -711,7 +780,10 @@ class MediaSource(BaseSource):
         super().update_config(config)
         new_path = (config.settings.get("path") or "").strip()
         new_paused = bool(config.settings.get("paused", False))
-        if new_path != old_path or new_paused != old_paused:
+        if new_path != old_path:
+            self._first_frame_event.clear()
+            self._wake_event.set()
+        elif new_paused != old_paused:
             self._wake_event.set()
 
     def _decode_loop(self) -> None:
@@ -728,7 +800,6 @@ class MediaSource(BaseSource):
                 speed = max(0.25, min(4.0, float(self.config.settings.get("speed", 1.0))))
                 paused = bool(self.config.settings.get("paused", False))
 
-                # Open or reopen file if path changed
                 if path != loaded_path:
                     if cap is not None:
                         cap.release()
@@ -736,11 +807,11 @@ class MediaSource(BaseSource):
                     loaded_path = path
                     decoded_idx = 0
                     anchor_time = 0.0
-                    self._first_frame_event.clear()
                     if not path or not os.path.isfile(path):
                         with self._lock:
                             self._latest_bgr = None
                             self._error = "Select a video file in Properties"
+                        self._first_frame_event.set()
                         self._wake_event.wait(0.25)
                         self._wake_event.clear()
                         continue
@@ -750,6 +821,7 @@ class MediaSource(BaseSource):
                         with self._lock:
                             self._latest_bgr = None
                             self._error = "Could not open video file"
+                        self._first_frame_event.set()
                         self._wake_event.wait(0.5)
                         self._wake_event.clear()
                         continue
@@ -764,11 +836,10 @@ class MediaSource(BaseSource):
                     self._wake_event.clear()
                     continue
 
-                # Auto-pause decoding when scene is off-screen (saves 100% CPU!)
                 now = time.perf_counter()
                 idle_offscreen = (now - self._last_access_time) > 0.6
                 if paused or (idle_offscreen and self._first_frame_event.is_set()):
-                    anchor_time = 0.0  # re-anchor cleanly on resume
+                    anchor_time = 0.0
                     self._wake_event.wait(0.1)
                     self._wake_event.clear()
                     continue
@@ -784,18 +855,15 @@ class MediaSource(BaseSource):
                     target_idx = int((now - anchor_time) * eff_fps) + 1
                     frames_to_advance = target_idx - decoded_idx
                     if frames_to_advance <= 0:
-                        # Sleep accurately until next frame is due
                         next_due = anchor_time + decoded_idx * frame_interval
                         wait_s = min(0.05, max(0.001, next_due - time.perf_counter()))
                         self._stop_event.wait(wait_s)
                         continue
                     if frames_to_advance > 12:
-                        # Too far behind (e.g. system hitch) — re-anchor smoothly instead of stalling
                         anchor_time = now
                         decoded_idx = 0
                         frames_to_advance = 1
 
-                # Skip intermediate frames via cheap grab() without full colorspace/resize if behind
                 ok = True
                 for _ in range(frames_to_advance - 1):
                     if not cap.grab():
@@ -814,6 +882,14 @@ class MediaSource(BaseSource):
                         anchor_time = time.perf_counter()
                         decoded_idx = 0
                         ok, bgr = cap.read()
+                        if not ok or bgr is None:
+                            cap.release()
+                            cap = cv2.VideoCapture(loaded_path)
+                            if cap.isOpened():
+                                ok, bgr = cap.read()
+                            else:
+                                cap.release()
+                                cap = None
                         if not ok or bgr is None:
                             self._stop_event.wait(0.05)
                             continue
@@ -845,11 +921,11 @@ class MediaSource(BaseSource):
         if was_idle:
             self._wake_event.set()
 
-        # Brief wait only on the very first frame after opening a valid file
-        path = (self.config.settings.get("path") or "").strip()
-        if path and not self._first_frame_event.is_set() and os.path.isfile(path):
-            self._wake_event.set()
-            self._first_frame_event.wait(timeout=0.25)
+        if not self._first_frame_event.is_set():
+            path = (self.config.settings.get("path") or "").strip()
+            if path:
+                self._wake_event.set()
+                self._first_frame_event.wait(timeout=0.25)
 
         with self._lock:
             frame = self._latest_bgr

@@ -4,6 +4,9 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
+import tempfile
+import time
 from pathlib import Path
 from typing import Optional
 
@@ -20,7 +23,11 @@ def default_config_dir() -> Path:
 
 def default_recordings_dir() -> str:
     rec = Path.home() / "Videos" / "PyOBS"
-    rec.mkdir(parents=True, exist_ok=True)
+    try:
+        rec.mkdir(parents=True, exist_ok=True)
+    except OSError:
+        rec = Path.home() / "StudioOne"
+        rec.mkdir(parents=True, exist_ok=True)
     return str(rec)
 
 
@@ -31,10 +38,32 @@ def default_project_path() -> Path:
 def save_project(project: StudioProject, path: Optional[str | Path] = None) -> Path:
     target = Path(path) if path else default_project_path()
     target.parent.mkdir(parents=True, exist_ok=True)
-    tmp = target.with_suffix(".tmp")
-    with open(tmp, "w", encoding="utf-8") as f:
-        json.dump(project.to_dict(), f, indent=2)
-    os.replace(tmp, target)
+    fd, tmp_name = tempfile.mkstemp(dir=str(target.parent), suffix=".tmp")
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(project.to_dict(), f, indent=2)
+            f.flush()
+            try:
+                os.fsync(f.fileno())
+            except OSError:
+                pass
+        # Retry atomic replace briefly on Windows (Defender/OneDrive can lock target momentarily)
+        for attempt in range(4):
+            try:
+                os.replace(tmp_path, target)
+                break
+            except PermissionError:
+                if attempt == 3:
+                    raise
+                time.sleep(0.05 * (attempt + 1))
+    except Exception:
+        try:
+            if tmp_path.exists():
+                tmp_path.unlink()
+        except OSError:
+            pass
+        raise
     return target
 
 
@@ -50,5 +79,9 @@ def load_project(path: Optional[str | Path] = None) -> StudioProject:
             if proj.scenes:
                 return proj
         except Exception:
-            pass
+            try:
+                backup = target.with_name(f"{target.name}.corrupt.{int(time.time())}")
+                shutil.copy2(target, backup)
+            except Exception:
+                pass
     return StudioProject.create_default(recordings_dir=default_recordings_dir())

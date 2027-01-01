@@ -40,9 +40,9 @@ def blend_transition(
     if transition_type == TransitionType.DIP_TO_BLACK.value:
         if p < 0.5:
             alpha = 1.0 - (p * 2.0)
-            return np.clip(from_bgr.astype(np.float32) * alpha, 0, 255).astype(np.uint8)
+            return cv2.convertScaleAbs(from_bgr, alpha=alpha)
         alpha = (p - 0.5) * 2.0
-        return np.clip(to_bgr.astype(np.float32) * alpha, 0, 255).astype(np.uint8)
+        return cv2.convertScaleAbs(to_bgr, alpha=alpha)
 
     if transition_type == TransitionType.WIPE_LEFT.value:
         split = int(round(w * e))
@@ -60,7 +60,7 @@ def blend_transition(
 
     if transition_type == TransitionType.SLIDE_LEFT.value:
         dx = int(round(w * e))
-        out = np.zeros_like(to_bgr)
+        out = np.empty_like(to_bgr)
         if w - dx > 0:
             out[:, : w - dx] = from_bgr[:, dx:]
         if dx > 0:
@@ -69,7 +69,7 @@ def blend_transition(
 
     if transition_type == TransitionType.SLIDE_RIGHT.value:
         dx = int(round(w * e))
-        out = np.zeros_like(to_bgr)
+        out = np.empty_like(to_bgr)
         if dx > 0:
             out[:, :dx] = to_bgr[:, w - dx :]
         if w - dx > 0:
@@ -78,7 +78,7 @@ def blend_transition(
 
     if transition_type == TransitionType.SLIDE_UP.value:
         dy = int(round(h * e))
-        out = np.zeros_like(to_bgr)
+        out = np.empty_like(to_bgr)
         if h - dy > 0:
             out[: h - dy, :] = from_bgr[dy:, :]
         if dy > 0:
@@ -87,7 +87,7 @@ def blend_transition(
 
     if transition_type == TransitionType.SLIDE_DOWN.value:
         dy = int(round(h * e))
-        out = np.zeros_like(to_bgr)
+        out = np.empty_like(to_bgr)
         if dy > 0:
             out[:dy, :] = to_bgr[h - dy :, :]
         if h - dy > 0:

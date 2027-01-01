@@ -51,6 +51,117 @@ def _no_window_kwargs() -> dict:
     return {}
 
 
+_HW_ENCODER_CACHE: dict[bool, str] = {}
+
+
+def detect_best_encoder(prefer_hevc: bool = False) -> str:
+    """Probe FFmpeg for a working GPU encoder (NVENC/QSV/AMF/VideoToolbox), falling back to libx264/libx265."""
+    cached = _HW_ENCODER_CACHE.get(prefer_hevc)
+    if cached is not None:
+        return cached
+
+    fallback = "libx265" if prefer_hevc else "libx264"
+    ffmpeg_bin = find_ffmpeg()
+    if not ffmpeg_bin:
+        _HW_ENCODER_CACHE[prefer_hevc] = fallback
+        return fallback
+
+    candidates = (
+        ["hevc_nvenc", "hevc_videotoolbox", "hevc_qsv", "hevc_amf"]
+        if prefer_hevc
+        else ["h264_nvenc", "h264_videotoolbox", "h264_qsv", "h264_amf"]
+    )
+    try:
+        enc_list = subprocess.run(
+            [ffmpeg_bin, "-hide_banner", "-encoders"],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=5,
+            **_no_window_kwargs(),
+        )
+        available_txt = (enc_list.stdout or "") + (enc_list.stderr or "")
+    except Exception:
+        _HW_ENCODER_CACHE[prefer_hevc] = fallback
+        return fallback
+
+    for enc in candidates:
+        if enc not in available_txt:
+            continue
+        # 1-frame smoke test ensures actual GPU hardware & driver exist (not just compiled into FFmpeg)
+        try:
+            probe = subprocess.run(
+                [
+                    ffmpeg_bin, "-hide_banner", "-loglevel", "error",
+                    "-f", "lavfi", "-i", "color=c=black:s=256x256:d=0.05",
+                    "-frames:v", "1", "-c:v", enc, "-f", "null", "-",
+                ],
+                capture_output=True,
+                timeout=4,
+                **_no_window_kwargs(),
+            )
+            if probe.returncode == 0:
+                _HW_ENCODER_CACHE[prefer_hevc] = enc
+                return enc
+        except Exception:
+            continue
+
+    _HW_ENCODER_CACHE[prefer_hevc] = fallback
+    return fallback
+
+
+def _sanitize_filename(name: str) -> str:
+    """Strip Windows-illegal filename characters."""
+    cleaned = "".join("_" if c in '<>:"/\\|?*' else c for c in name).strip().strip(".")
+    return cleaned or "recording"
+
+
+def _build_video_encoder_args(
+    mode: str, codec: str, preset: str, bitrate_kbps: int, crf: Optional[int], gop: int
+) -> List[str]:
+    """Return encoder-specific FFmpeg video flags for software and GPU hardware encoders."""
+    args = ["-c:v", codec, "-pix_fmt", "yuv420p", "-g", str(gop)]
+
+    if codec in ("h264_nvenc", "hevc_nvenc"):
+        args += ["-preset", "p4", "-tune", "ll" if mode == "stream" else "hq"]
+        if mode == "record" and crf is not None:
+            args += ["-rc", "vbr", "-cq", str(max(12, min(32, int(crf)))), "-b:v", "0", "-maxrate", f"{bitrate_kbps}k", "-bufsize", f"{bitrate_kbps * 2}k"]
+        else:
+            args += ["-rc", "cbr", "-b:v", f"{bitrate_kbps}k", "-maxrate", f"{bitrate_kbps}k", "-bufsize", f"{bitrate_kbps * 2}k"]
+        return args
+
+    if codec in ("h264_amf", "hevc_amf"):
+        args += ["-quality", "speed" if mode == "stream" else "balanced", "-b:v", f"{bitrate_kbps}k", "-maxrate", f"{bitrate_kbps}k", "-bufsize", f"{bitrate_kbps * 2}k"]
+        return args
+
+    if codec in ("h264_qsv", "hevc_qsv"):
+        args += ["-preset", "veryfast", "-b:v", f"{bitrate_kbps}k", "-maxrate", f"{bitrate_kbps}k", "-bufsize", f"{bitrate_kbps * 2}k"]
+        return args
+
+    if codec in ("h264_videotoolbox", "hevc_videotoolbox"):
+        args += ["-realtime", "true", "-b:v", f"{bitrate_kbps}k", "-maxrate", f"{bitrate_kbps}k", "-bufsize", f"{bitrate_kbps * 2}k"]
+        return args
+
+    # Software x264 / x265
+    args += ["-preset", preset]
+    if mode == "record" and crf is not None and codec in ("libx264", "libx265"):
+        args += [
+            "-crf", str(max(10, min(32, int(crf)))),
+            "-maxrate", f"{bitrate_kbps}k",
+            "-bufsize", f"{bitrate_kbps * 2}k",
+        ]
+    else:
+        args += [
+            "-b:v", f"{bitrate_kbps}k",
+            "-maxrate", f"{bitrate_kbps}k",
+            "-bufsize", f"{bitrate_kbps * 2}k",
+        ]
+    if mode == "stream" and codec == "libx264":
+        args += ["-tune", "zerolatency"]
+    return args
+
+
 class FFmpegOutputPipeline:
     """Feeds raw BGR24 video frames + s16le stereo PCM audio into a single FFmpeg process."""
 
@@ -89,10 +200,10 @@ class FFmpegOutputPipeline:
         self.realtime_pace = bool(realtime_pace)
 
         self._proc: Optional[subprocess.Popen] = None
-        self._video_queue: queue.Queue[Optional[bytes]] = queue.Queue(maxsize=60)
+        self._video_queue: queue.Queue[Optional[np.ndarray]] = queue.Queue(maxsize=60)
         self._audio_queue: queue.Queue[Optional[bytes]] = queue.Queue(maxsize=160)
         self._latest_frame_lock = threading.Lock()
-        self._latest_frame_bytes: Optional[bytes] = None
+        self._latest_frame_arr: Optional[np.ndarray] = None
         self._stop_video_event = threading.Event()
         self._video_thread: Optional[threading.Thread] = None
         self._audio_thread: Optional[threading.Thread] = None
@@ -131,7 +242,8 @@ class FFmpegOutputPipeline:
             pass_fds = (r_fd,)
         else:
             srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-            srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            if hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
+                srv.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
             srv.bind(("127.0.0.1", 0))
             port = srv.getsockname()[1]
             srv.listen(1)
@@ -159,24 +271,11 @@ class FFmpegOutputPipeline:
             "-i", audio_input_uri,
             "-map", "0:v:0",
             "-map", "1:a:0",
-            "-c:v", self.video_codec,
-            "-pix_fmt", "yuv420p",
-            "-preset", self.preset,
-            "-g", str(gop),
         ]
 
-        if self.mode == "record" and self.crf is not None and self.video_codec in ("libx264", "libx265"):
-            cmd += [
-                "-crf", str(max(10, min(32, int(self.crf)))),
-                "-maxrate", f"{self.video_bitrate_kbps}k",
-                "-bufsize", f"{self.video_bitrate_kbps * 2}k",
-            ]
-        else:
-            cmd += [
-                "-b:v", f"{self.video_bitrate_kbps}k",
-                "-maxrate", f"{self.video_bitrate_kbps}k",
-                "-bufsize", f"{self.video_bitrate_kbps * 2}k",
-            ]
+        cmd += _build_video_encoder_args(
+            self.mode, self.video_codec, self.preset, self.video_bitrate_kbps, self.crf, gop
+        )
 
         cmd += [
             "-c:a", "aac",
@@ -185,21 +284,39 @@ class FFmpegOutputPipeline:
         ]
 
         if self.mode == "stream":
-            cmd += ["-tune", "zerolatency", "-f", "flv", self.target]
+            fmt = "mpegts" if self.target.lower().startswith(("srt://", "udp://")) else "flv"
+            cmd += ["-f", fmt, self.target]
         else:
             if self.container.lower() in ("mp4", "mov"):
                 cmd += ["-movflags", "+faststart"]
             cmd.append(self.target)
 
-        self._proc = subprocess.Popen(
-            cmd,
-            stdin=subprocess.PIPE,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.PIPE,
-            pass_fds=pass_fds,
-            bufsize=0,
-            **_no_window_kwargs(),
-        )
+        try:
+            self._proc = subprocess.Popen(
+                cmd,
+                stdin=subprocess.PIPE,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.PIPE,
+                pass_fds=pass_fds,
+                bufsize=0,
+                **_no_window_kwargs(),
+            )
+        except Exception:
+            for fd_attr in ("_audio_r_fd", "_audio_w_fd"):
+                fd = getattr(self, fd_attr)
+                if fd is not None:
+                    try:
+                        os.close(fd)
+                    except OSError:
+                        pass
+                    setattr(self, fd_attr, None)
+            if self._audio_tcp_server is not None:
+                try:
+                    self._audio_tcp_server.close()
+                except Exception:
+                    pass
+                self._audio_tcp_server = None
+            raise
 
         if self._audio_r_fd is not None:
             try:
@@ -211,7 +328,7 @@ class FFmpegOutputPipeline:
         self._running = True
         self._paused = False
         self._stop_video_event.clear()
-        self._latest_frame_bytes = None
+        self._latest_frame_arr = None
         self._start_time = time.perf_counter()
         self._paused_accum = 0.0
         self.frames_written = 0
@@ -232,45 +349,65 @@ class FFmpegOutputPipeline:
             self._running = False
             return
         if frame_bgr.shape[1] != self.width or frame_bgr.shape[0] != self.height:
-            interp = cv2.INTER_AREA if (self.width < frame_bgr.shape[1]) else cv2.INTER_CUBIC
+            interp = cv2.INTER_AREA if (self.width < frame_bgr.shape[1]) else cv2.INTER_LINEAR
             frame_bgr = cv2.resize(frame_bgr, (self.width, self.height), interpolation=interp)
         if not frame_bgr.flags["C_CONTIGUOUS"]:
             frame_bgr = np.ascontiguousarray(frame_bgr)
-        raw = frame_bgr.tobytes()
 
         if self.realtime_pace:
+            # Zero-copy reference swap (avoids 6.2 MB tobytes() copy on compositor thread!)
             with self._latest_frame_lock:
-                self._latest_frame_bytes = raw
+                self._latest_frame_arr = frame_bgr
         else:
-            try:
-                self._video_queue.put_nowait(raw)
-            except queue.Full:
-                self.dropped_frames += 1
+            # Offline flush (ReplayBuffer.save_replay): block with backpressure so ZERO frames are dropped!
+            while self._running and (self._proc is None or self._proc.poll() is None):
+                try:
+                    self._video_queue.put(frame_bgr, timeout=0.25)
+                    return
+                except queue.Full:
+                    continue
 
     def push_audio_pcm(self, pcm_bytes: bytes) -> None:
         if not self._running or self._paused:
             return
         if self._proc is not None and self._proc.poll() is not None:
             return
-        try:
-            self._audio_queue.put_nowait(pcm_bytes)
-        except queue.Full:
-            pass
+        if self.realtime_pace:
+            try:
+                self._audio_queue.put_nowait(pcm_bytes)
+            except queue.Full:
+                pass
+        else:
+            # Offline flush: block with backpressure so ZERO replay audio is dropped!
+            while self._running and (self._proc is None or self._proc.poll() is None):
+                try:
+                    self._audio_queue.put(pcm_bytes, timeout=0.25)
+                    return
+                except queue.Full:
+                    continue
 
     def _video_writer(self) -> None:
         assert self._proc is not None and self._proc.stdin is not None
         stdin = self._proc.stdin
+        winmm = None
+        if os.name == "nt" and self.realtime_pace:
+            try:
+                import ctypes
+
+                winmm = ctypes.windll.winmm
+                winmm.timeBeginPeriod(1)
+            except Exception:
+                winmm = None
         try:
             if self.realtime_pace:
-                # Wallclock-paced exact CFR writer: prevents A/V lip-sync drift on slower CPUs
                 interval = 1.0 / float(self.fps)
                 next_tick = time.perf_counter()
                 while not self._stop_video_event.is_set():
                     if not self._paused:
                         with self._latest_frame_lock:
-                            frame = self._latest_frame_bytes
+                            frame = self._latest_frame_arr
                         if frame is not None:
-                            stdin.write(frame)
+                            stdin.write(memoryview(frame))
                             self.frames_written += 1
                     next_tick += interval
                     now = time.perf_counter()
@@ -285,12 +422,18 @@ class FFmpegOutputPipeline:
                     item = self._video_queue.get()
                     if item is None:
                         break
-                    stdin.write(item)
+                    stdin.write(memoryview(item))
                     self.frames_written += 1
         except (BrokenPipeError, OSError) as exc:
-            self.last_error = f"Video pipe closed: {exc}"
+            if self._running:
+                self.last_error = f"Video pipe closed: {exc}"
             self._running = False
         finally:
+            if winmm is not None:
+                try:
+                    winmm.timeEndPeriod(1)
+                except Exception:
+                    pass
             try:
                 stdin.flush()
                 stdin.close()
@@ -305,7 +448,8 @@ class FFmpegOutputPipeline:
                     conn, _ = self._audio_tcp_server.accept()
                     self._audio_tcp_conn = conn
                 except Exception as exc:
-                    self.last_error = f"Audio TCP handshake failed: {exc}"
+                    if self._running:
+                        self.last_error = f"Audio TCP handshake failed: {exc}"
                     return
 
             while True:
@@ -337,6 +481,7 @@ class FFmpegOutputPipeline:
                     conn.close()
                 except Exception:
                     pass
+            self._audio_tcp_conn = None
             if self._audio_tcp_server is not None:
                 try:
                     self._audio_tcp_server.close()
@@ -354,6 +499,12 @@ class FFmpegOutputPipeline:
                     self._stderr_tail.append(line)
         except Exception:
             pass
+        finally:
+            try:
+                if self._proc is not None and self._proc.stderr is not None:
+                    self._proc.stderr.close()
+            except Exception:
+                pass
 
     def set_paused(self, paused: bool) -> None:
         if not self._running or self.mode != "record":
@@ -391,26 +542,42 @@ class FFmpegOutputPipeline:
         self._running = False
         self._paused = False
         self._stop_video_event.set()
+        # Unblock Windows TCP accept() immediately if FFmpeg exited before connecting
+        if self._audio_tcp_server is not None and self._audio_tcp_conn is None:
+            try:
+                self._audio_tcp_server.close()
+            except Exception:
+                pass
+
         for q in (self._video_queue, self._audio_queue):
             try:
-                q.put(None, timeout=0.5)
+                q.put(None, timeout=1.0)
             except queue.Full:
+                while not q.empty():
+                    try:
+                        q.get_nowait()
+                    except queue.Empty:
+                        break
                 try:
-                    q.get_nowait()
                     q.put_nowait(None)
-                except Exception:
+                except queue.Full:
                     pass
 
         if self._video_thread is not None and self._video_thread.is_alive():
-            self._video_thread.join(timeout=3.0)
+            self._video_thread.join(timeout=4.0)
         if self._audio_thread is not None and self._audio_thread.is_alive():
-            self._audio_thread.join(timeout=3.0)
+            self._audio_thread.join(timeout=4.0)
 
         rc = 0
         if self._proc is not None:
             try:
                 rc = self._proc.wait(timeout=timeout)
             except subprocess.TimeoutExpired:
+                try:
+                    if self._proc.stdin is not None:
+                        self._proc.stdin.close()
+                except Exception:
+                    pass
                 self._proc.terminate()
                 try:
                     rc = self._proc.wait(timeout=2.0)
@@ -439,6 +606,25 @@ class OutputManager:
         self.last_recording_path: str = ""
         self.last_error: str = ""
 
+    def _cleanup_dead_recorder(self) -> None:
+        if self._recorder is not None and not self._recorder.is_running:
+            dead = self._recorder
+            self._recorder = None
+            self.compositor.remove_program_callback(dead.push_video_frame)
+            self.mixer.remove_pcm_callback(dead.push_audio_pcm)
+            dead.stop(timeout=2.0)
+
+    def _cleanup_dead_streamers(self) -> None:
+        alive: List[FFmpegOutputPipeline] = []
+        for st in self._streamers:
+            if st.is_running:
+                alive.append(st)
+            else:
+                self.compositor.remove_program_callback(st.push_video_frame)
+                self.mixer.remove_pcm_callback(st.push_audio_pcm)
+                st.stop(timeout=2.0)
+        self._streamers = alive
+
     def start_recording(
         self,
         video: VideoSettings,
@@ -447,6 +633,7 @@ class OutputManager:
         explicit_path: Optional[str] = None,
     ) -> str:
         with self._lock:
+            self._cleanup_dead_recorder()
             if self._recorder is not None and self._recorder.is_running:
                 return self.last_recording_path
 
@@ -455,9 +642,18 @@ class OutputManager:
             else:
                 out_dir = rec.output_dir or os.path.join(os.path.expanduser("~"), "Videos", "PyOBS")
                 os.makedirs(out_dir, exist_ok=True)
-                stem = datetime.now().strftime(rec.filename_pattern or "recording_%Y-%m-%d_%H-%M-%S")
+                stem = _sanitize_filename(datetime.now().strftime(rec.filename_pattern or "recording_%Y-%m-%d_%H-%M-%S"))
                 ext = (rec.container or "mp4").lstrip(".")
                 out_path = os.path.join(out_dir, f"{stem}.{ext}")
+
+            codec = rec.video_codec
+            if codec in ("auto", ""):
+                codec = detect_best_encoder(prefer_hevc=bool(rec.use_hevc))
+            elif rec.use_hevc and codec == "libx264":
+                codec = detect_best_encoder(prefer_hevc=True)
+            elif codec == "libx264":
+                # Auto-upgrade to verified GPU hardware H.264 if available (huge CPU win!)
+                codec = detect_best_encoder(prefer_hevc=False)
 
             pipeline = FFmpegOutputPipeline(
                 mode="record",
@@ -467,7 +663,7 @@ class OutputManager:
                 fps=video.fps,
                 sample_rate=audio.sample_rate,
                 audio_channels=audio.channels,
-                video_codec=rec.video_codec,
+                video_codec=codec,
                 preset=rec.preset,
                 video_bitrate_kbps=rec.video_bitrate_kbps,
                 audio_bitrate_kbps=rec.audio_bitrate_kbps,
@@ -509,6 +705,7 @@ class OutputManager:
         rec: Optional[RecordingSettings] = None,
     ) -> List[str]:
         with self._lock:
+            self._cleanup_dead_streamers()
             if self.is_streaming:
                 return [s.target for s in self._streamers]
 
@@ -516,6 +713,7 @@ class OutputManager:
             if not urls:
                 raise ValueError("Please configure at least one valid RTMP/RTMPS URL and stream key in Settings → Stream.")
 
+            stream_codec = detect_best_encoder(prefer_hevc=False)
             started: List[FFmpegOutputPipeline] = []
             try:
                 for url in urls:
@@ -527,7 +725,7 @@ class OutputManager:
                         fps=video.fps,
                         sample_rate=audio.sample_rate,
                         audio_channels=audio.channels,
-                        video_codec="libx264",
+                        video_codec=stream_codec,
                         preset=stream.preset,
                         video_bitrate_kbps=stream.video_bitrate_kbps,
                         audio_bitrate_kbps=stream.audio_bitrate_kbps,
@@ -546,7 +744,6 @@ class OutputManager:
 
             self._streamers = started
 
-            # Optional local stream archive so user can compress for Discord after stream ends
             self._stream_archive_path = ""
             if stream.auto_archive_stream and rec is not None and not self.is_recording:
                 self._stream_archive_path = self.start_recording(video, rec, audio)
