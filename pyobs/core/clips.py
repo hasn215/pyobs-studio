@@ -42,18 +42,32 @@ def _thumbs_dir(base_dir: str) -> Path:
     return p
 
 
-def ensure_video_thumbnail(video_path: str, base_dir: str) -> str:
-    """Extract and cache a crisp 320x180 JPEG thumbnail for a video clip (Windows Unicode-safe)."""
+def _thumb_cache_path(video_path: str, base_dir: str) -> Optional[Path]:
     import hashlib
 
     vp = Path(video_path)
     if not vp.is_file():
-        return ""
+        return None
     stat = vp.stat()
     tdir = _thumbs_dir(base_dir)
-    # Include short path hash so identical filenames in different game folders never collide
     phash = hashlib.md5(str(vp).encode("utf-8", errors="ignore")).hexdigest()[:8]
-    thumb = tdir / f"{vp.stem}_{phash}_{int(stat.st_mtime)}.jpg"
+    return tdir / f"{vp.stem}_{phash}_{int(stat.st_mtime)}.jpg"
+
+
+def get_cached_thumbnail(video_path: str, base_dir: str) -> str:
+    """Return cached JPEG thumbnail path if already generated, else empty string (no decoding)."""
+    thumb = _thumb_cache_path(video_path, base_dir)
+    if thumb is not None and thumb.is_file():
+        return str(thumb)
+    return ""
+
+
+def ensure_video_thumbnail(video_path: str, base_dir: str) -> str:
+    """Extract and cache a crisp 320x180 JPEG thumbnail for a video clip (Windows Unicode-safe)."""
+    vp = Path(video_path)
+    thumb = _thumb_cache_path(video_path, base_dir)
+    if thumb is None:
+        return ""
     if thumb.is_file():
         return str(thumb)
 

@@ -30,7 +30,7 @@ from pyobs.models import AudioChannelConfig
 
 
 class StereoVUMeterWidget(QWidget):
-    """Broadcast horizontal stereo L/R VU meter (-60 dB to 0 dB) with peak hold markers."""
+    """Broadcast horizontal stereo L/R VU meter (-60 dB to 0 dB) with peak hold & clip indicator."""
 
     def __init__(self, parent: Optional[QWidget] = None):
         super().__init__(parent)
@@ -39,7 +39,26 @@ class StereoVUMeterWidget(QWidget):
         self.setFixedHeight(29)
         self.setMinimumWidth(140)
 
+        # Cached paint objects (zero per-frame QColor/QFont/QGradient churn)
+        self._bg_col = QColor("#14161c")
+        self._trough_col = QColor("#1e222d")
+        self._peak_hot_col = QColor("#ff4757")
+        self._peak_ok_col = QColor("#eef2ff")
+        self._tick_pen = QPen(QColor("#78829c"), 1)
+        self._tick_font = QFont("DejaVu Sans", 6)
+        self._grad_cache_key: tuple[int, bool] = (-1, False)
+        self._grad_cache: Optional[QLinearGradient] = None
+
     def set_reading(self, reading: MeterReading, muted: bool = False) -> None:
+        old = self._reading
+        if (
+            muted == self._muted
+            and abs(reading.left_db - old.left_db) < 0.15
+            and abs(reading.right_db - old.right_db) < 0.15
+            and abs(reading.peak_left_db - old.peak_left_db) < 0.15
+            and abs(reading.peak_right_db - old.peak_right_db) < 0.15
+        ):
+            return
         self._reading = reading
         self._muted = muted
         self.update()
@@ -48,34 +67,39 @@ class StereoVUMeterWidget(QWidget):
     def _db_to_ratio(db: float) -> float:
         return max(0.0, min(1.0, (db - MIN_DB) / (0.0 - MIN_DB)))
 
+    def _get_gradient(self, w: int) -> QLinearGradient:
+        key = (w, self._muted)
+        if self._grad_cache is None or self._grad_cache_key != key:
+            grad = QLinearGradient(0, 0, w, 0)
+            if self._muted:
+                grad.setColorAt(0.0, QColor("#3e4454"))
+                grad.setColorAt(1.0, QColor("#5c6478"))
+            else:
+                grad.setColorAt(0.00, QColor("#1f9e53"))
+                grad.setColorAt(0.65, QColor("#39cc6b"))
+                grad.setColorAt(0.76, QColor("#e3c12b"))
+                grad.setColorAt(0.88, QColor("#f07829"))
+                grad.setColorAt(1.00, QColor("#e83845"))
+            self._grad_cache = grad
+            self._grad_cache_key = key
+        return self._grad_cache
+
     def paintEvent(self, _event) -> None:
         p = QPainter(self)
         p.setRenderHint(QPainter.RenderHint.Antialiasing, False)
         w = self.width()
         h = self.height()
 
-        p.fillRect(0, 0, w, h, QColor("#14161c"))
+        p.fillRect(0, 0, w, h, self._bg_col)
 
         bar_h = 6
         y_l = 2
         y_r = 10
 
-        # Background troughs
-        p.fillRect(1, y_l, w - 2, bar_h, QColor("#1e222d"))
-        p.fillRect(1, y_r, w - 2, bar_h, QColor("#1e222d"))
+        p.fillRect(1, y_l, w - 2, bar_h, self._trough_col)
+        p.fillRect(1, y_r, w - 2, bar_h, self._trough_col)
 
-        grad = QLinearGradient(0, 0, w, 0)
-        if self._muted:
-            grad.setColorAt(0.0, QColor("#3e4454"))
-            grad.setColorAt(1.0, QColor("#5c6478"))
-        else:
-            # Broadcast green -> yellow (-20dB = 0.66) -> red (-9dB = 0.85)
-            grad.setColorAt(0.00, QColor("#1f9e53"))
-            grad.setColorAt(0.65, QColor("#39cc6b"))
-            grad.setColorAt(0.76, QColor("#e3c12b"))
-            grad.setColorAt(0.88, QColor("#f07829"))
-            grad.setColorAt(1.00, QColor("#e83845"))
-
+        grad = self._get_gradient(w)
         for y_pos, level_db, peak_db in (
             (y_l, self._reading.left_db, self._reading.peak_left_db),
             (y_r, self._reading.right_db, self._reading.peak_right_db),
@@ -88,13 +112,13 @@ class StereoVUMeterWidget(QWidget):
             pr = self._db_to_ratio(peak_db)
             if pr > 0.01:
                 px = min(w - 3, max(1, int((w - 2) * pr)))
-                peak_col = QColor("#ff4757") if peak_db >= -3.0 else QColor("#eef2ff")
+                peak_col = self._peak_hot_col if peak_db >= -3.0 else self._peak_ok_col
                 p.fillRect(px, y_pos, 2, bar_h, peak_col)
+            if peak_db >= -0.5 and not self._muted:
+                p.fillRect(w - 4, y_pos, 3, bar_h, self._peak_hot_col)
 
-        # Tick marks & cleanly spaced dB scale
-        p.setPen(QPen(QColor("#78829c"), 1))
-        font = QFont("DejaVu Sans", 6)
-        p.setFont(font)
+        p.setPen(self._tick_pen)
+        p.setFont(self._tick_font)
         for db_tick in (-60, -40, -20, -9, 0):
             ratio = self._db_to_ratio(float(db_tick))
             tx = int(1 + (w - 4) * ratio)
@@ -182,6 +206,8 @@ class _AudioStripWidget(QFrame):
         self.cfg = cfg
         self.setFrameShape(QFrame.Shape.NoFrame)
         self.setStyleSheet("QFrame { background-color: #161b28; border: 1px solid #263046; border-radius: 8px; }")
+        self.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.customContextMenuRequested.connect(lambda pos: self._open_menu(self.mapToGlobal(pos)))
 
         root = QVBoxLayout(self)
         root.setContentsMargins(8, 7, 8, 7)
@@ -197,15 +223,15 @@ class _AudioStripWidget(QFrame):
 
         self.dsp_btn = QPushButton("DSP")
         self.dsp_btn.setObjectName("toolBtn")
-        self.dsp_btn.setFixedSize(36, 22)
+        self.dsp_btn.setFixedSize(40, 26)
         self.dsp_btn.setToolTip("Noise Gate, Compressor, 3-Band EQ, Sync Delay, Voice FX routing")
         self.dsp_btn.clicked.connect(lambda: self.dsp_requested.emit(self.cfg.id))
 
         self.gear_btn = QPushButton("⚙")
         self.gear_btn.setObjectName("toolBtn")
-        self.gear_btn.setFixedSize(24, 22)
-        self.gear_btn.setToolTip("Channel options")
-        self.gear_btn.clicked.connect(self._open_menu)
+        self.gear_btn.setFixedSize(28, 26)
+        self.gear_btn.setToolTip("Channel options (or right-click anywhere on strip)")
+        self.gear_btn.clicked.connect(lambda: self._open_menu(self.gear_btn.mapToGlobal(self.gear_btn.rect().bottomLeft())))
 
         top.addWidget(self.name_lbl, 1)
         top.addWidget(self.db_lbl)
@@ -227,7 +253,7 @@ class _AudioStripWidget(QFrame):
         self.mute_btn.setObjectName("muteBtn")
         self.mute_btn.setCheckable(True)
         self.mute_btn.setChecked(cfg.muted)
-        self.mute_btn.setFixedSize(32, 24)
+        self.mute_btn.setFixedSize(34, 26)
         self.mute_btn.toggled.connect(self._on_mute)
 
         ctrl.addWidget(self.slider, 1)
@@ -251,16 +277,29 @@ class _AudioStripWidget(QFrame):
         self.mute_btn.setText("🔇" if checked else "🔊")
         self.changed.emit()
 
-    def _open_menu(self) -> None:
+    def _open_menu(self, global_pos=None) -> None:
         menu = QMenu(self)
-        act_props = menu.addAction("Properties...")
-        act_reset = menu.addAction("Reset Volume (0.0 dB)")
+        act_props = menu.addAction("⚙  Audio Properties...")
+        act_dsp = menu.addAction("🎛  DSP Filters && EQ...")
+        vfx_on = bool(getattr(self.cfg, "voice_fx_enabled", False))
+        act_vfx = menu.addAction("🎙  Disable Voice Changer Routing" if vfx_on else "🎙  Route Through Voice Changer")
         menu.addSeparator()
-        act_del = menu.addAction("Remove Audio Channel")
+        act_mute = menu.addAction("🔊  Unmute Channel" if self.cfg.muted else "🔇  Mute Channel")
+        act_reset = menu.addAction("↺  Reset Volume (0.0 dB)")
+        menu.addSeparator()
+        act_del = menu.addAction("🗑  Remove Audio Channel")
 
-        chosen = menu.exec(self.gear_btn.mapToGlobal(self.gear_btn.rect().bottomLeft()))
+        pos = global_pos if global_pos is not None else self.gear_btn.mapToGlobal(self.gear_btn.rect().bottomLeft())
+        chosen = menu.exec(pos)
         if chosen == act_props:
             self.edit_requested.emit(self.cfg.id)
+        elif chosen == act_dsp:
+            self.dsp_requested.emit(self.cfg.id)
+        elif chosen == act_vfx:
+            self.cfg.voice_fx_enabled = not vfx_on
+            self.changed.emit()
+        elif chosen == act_mute:
+            self.mute_btn.setChecked(not self.cfg.muted)
         elif chosen == act_reset:
             self.slider.setValue(100)
         elif chosen == act_del:
@@ -317,9 +356,9 @@ class AudioMixerWidget(QWidget):
         bar.addStretch(1)
         root.addLayout(bar)
 
-        self.rebuild(channels)
+        self.rebuild(channels, sync_mixer=False)
 
-    def rebuild(self, channels: List[AudioChannelConfig]) -> None:
+    def rebuild(self, channels: List[AudioChannelConfig], sync_mixer: bool = True) -> None:
         self.channels = channels
         for strip in self._strips.values():
             strip.setParent(None)
@@ -342,7 +381,8 @@ class AudioMixerWidget(QWidget):
             self._container_layout.addWidget(strip)
 
         self._container_layout.addStretch(1)
-        self.mixer.sync_channels(self.channels)
+        if sync_mixer:
+            self.mixer.sync_channels(self.channels)
 
     def _open_dsp(self, channel_id: str) -> None:
         from pyobs.ui.panels import AudioDSPDialog

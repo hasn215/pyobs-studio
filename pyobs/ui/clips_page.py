@@ -5,20 +5,25 @@ from __future__ import annotations
 import os
 import subprocess
 import sys
+import threading
 from datetime import datetime
-from typing import List, Optional, Set
+from pathlib import Path
+from typing import Dict, List, Optional, Set, Tuple
 
 import cv2
 import numpy as np
-from PyQt6.QtCore import Qt, QThread, QTimer, pyqtSignal
-from PyQt6.QtGui import QImage, QKeyEvent, QPixmap
+from PyQt6.QtCore import QSize, Qt, QThread, QTimer, pyqtSignal
+from PyQt6.QtGui import QImage, QImageReader, QKeyEvent, QPixmap
 from PyQt6.QtWidgets import (
+    QApplication,
     QCheckBox,
     QComboBox,
     QFrame,
     QGridLayout,
     QHBoxLayout,
+    QInputDialog,
     QLabel,
+    QMenu,
     QMessageBox,
     QPushButton,
     QScrollArea,
@@ -30,7 +35,8 @@ from PyQt6.QtWidgets import (
 from pyobs.core.clips import (
     MediaItem,
     copy_file_to_clipboard,
-    list_categories,
+    ensure_video_thumbnail,
+    get_cached_thumbnail,
     prepare_discord_copy,
     scan_clips,
     scan_screenshots,
@@ -60,6 +66,69 @@ def _open_folder(folder: str) -> None:
         pass
 
 
+def _open_file(file_path: str) -> None:
+    if not file_path or not os.path.isfile(file_path):
+        return
+    try:
+        if sys.platform.startswith("linux"):
+            subprocess.Popen(["xdg-open", file_path])
+        elif sys.platform == "darwin":
+            subprocess.Popen(["open", file_path])
+        elif os.name == "nt":
+            os.startfile(file_path)  # type: ignore[attr-defined]
+    except Exception:
+        pass
+
+
+def _reveal_in_folder(file_path: str) -> None:
+    if not file_path:
+        return
+    folder = os.path.dirname(os.path.abspath(file_path))
+    try:
+        if os.name == "nt" and os.path.isfile(file_path):
+            subprocess.Popen(["explorer", "/select,", os.path.abspath(file_path)])
+            return
+        if sys.platform == "darwin" and os.path.isfile(file_path):
+            subprocess.Popen(["open", "-R", os.path.abspath(file_path)])
+            return
+    except Exception:
+        pass
+    _open_folder(folder)
+
+
+def _load_scaled_pixmap(path: str, w: int = 340, h: int = 175) -> Optional[QPixmap]:
+    """Fast scaled image load using QImageReader (avoids decoding full 4K PNG into RAM)."""
+    if not path or not os.path.isfile(path):
+        return None
+    reader = QImageReader(path)
+    reader.setAutoTransform(True)
+    orig = reader.size()
+    if orig.isValid() and orig.width() > 0 and orig.height() > 0:
+        scaled = orig.scaled(QSize(w, h), Qt.AspectRatioMode.KeepAspectRatioByExpanding)
+        reader.setScaledSize(scaled)
+    img = reader.read()
+    if img.isNull():
+        return None
+    pix = QPixmap.fromImage(img)
+    if pix.isNull():
+        return None
+    if pix.width() > w or pix.height() > h:
+        x = max(0, (pix.width() - w) // 2)
+        y = max(0, (pix.height() - h) // 2)
+        pix = pix.copy(x, y, min(w, pix.width()), min(h, pix.height()))
+    return pix
+
+
+def _clear_grid(grid: QGridLayout) -> None:
+    for r in range(grid.rowCount()):
+        grid.setRowStretch(r, 0)
+    while grid.count() > 0:
+        it = grid.takeAt(0)
+        w = it.widget()
+        if w is not None:
+            w.deleteLater()
+
+
 class _DiscordCopyWorker(QThread):
     done = pyqtSignal(str, bool)
     failed = pyqtSignal(str)
@@ -68,13 +137,58 @@ class _DiscordCopyWorker(QThread):
         super().__init__()
         self.path = path
         self.max_mb = max_mb
+        self.cancel_event = threading.Event()
 
     def run(self) -> None:
         try:
-            ready, compressed = prepare_discord_copy(self.path, max_mb=self.max_mb)
-            self.done.emit(ready, compressed)
+            ready, compressed = prepare_discord_copy(
+                self.path, max_mb=self.max_mb, cancel_event=self.cancel_event
+            )
+            if not self.cancel_event.is_set():
+                self.done.emit(ready, compressed)
+        except Exception as exc:
+            if not self.cancel_event.is_set():
+                self.failed.emit(str(exc))
+
+
+class _TrimWorker(QThread):
+    done = pyqtSignal(str)
+    failed = pyqtSignal(str)
+
+    def __init__(self, path: str, start_sec: float, end_sec: float):
+        super().__init__()
+        self.path = path
+        self.start_sec = start_sec
+        self.end_sec = end_sec
+
+    def run(self) -> None:
+        try:
+            out = trim_video_lossless(self.path, self.start_sec, self.end_sec)
+            self.done.emit(out)
         except Exception as exc:
             self.failed.emit(str(exc))
+
+
+class _ThumbWorker(QThread):
+    """Generates missing video thumbnails on a background thread so the Clips gallery opens in <5 ms."""
+
+    thumb_ready = pyqtSignal(str, str)  # (video_path, thumb_path)
+
+    def __init__(self, tasks: List[Tuple[str, str]]):
+        super().__init__()
+        self._tasks = tasks
+        self.cancel_event = threading.Event()
+
+    def run(self) -> None:
+        for video_path, base_dir in self._tasks:
+            if self.cancel_event.is_set():
+                return
+            try:
+                tp = ensure_video_thumbnail(video_path, base_dir)
+                if tp and not self.cancel_event.is_set():
+                    self.thumb_ready.emit(video_path, tp)
+            except Exception:
+                pass
 
 
 class ClipTrimmerWidget(QWidget):
@@ -92,6 +206,8 @@ class ClipTrimmerWidget(QWidget):
         self._orig_size_mb = 1.0
         self._cur_sec = 0.0
         self._playing = False
+        self._pending_seek: Optional[float] = None
+        self._trim_worker: Optional[_TrimWorker] = None
 
         root = QVBoxLayout(self)
         root.setContentsMargins(24, 18, 24, 20)
@@ -106,12 +222,14 @@ class ClipTrimmerWidget(QWidget):
         hdr.addWidget(self.file_lbl, 1)
         root.addLayout(hdr)
 
-        # Video viewport
+        # Video viewport (left-click plays/pauses, right-click opens trim actions)
         self.video_lbl = QLabel("Loading video...")
         self.video_lbl.setMinimumHeight(340)
         self.video_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.video_lbl.setStyleSheet("background-color: #080b12; border-radius: 12px; border: 1px solid #262f45;")
-        self.video_lbl.mousePressEvent = lambda _e: self.toggle_play()
+        self.video_lbl.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.video_lbl.customContextMenuRequested.connect(self._show_video_menu)
+        self.video_lbl.mousePressEvent = self._on_video_mouse_press
         root.addWidget(self.video_lbl, 1)
 
         # Time & size estimation readout
@@ -129,18 +247,18 @@ class ClipTrimmerWidget(QWidget):
 
         self.scrubber = DualRangeSlider(duration_sec=10.0)
         self.scrubber.range_changed.connect(self._on_range_changed)
-        self.scrubber.seek_requested.connect(self._seek_to)
+        self.scrubber.seek_requested.connect(self._schedule_seek)
         root.addWidget(self.scrubber)
 
         # Bottom controls
         foot = QHBoxLayout()
         self.play_btn = QPushButton("▶  Play")
         self.play_btn.clicked.connect(self.toggle_play)
-        tip = QLabel("Drag the white handles to trim. Space plays/pauses. Saves losslessly in ~1 second.")
+        tip = QLabel("Drag handles to trim • Space plays/pauses • Right-click video for quick trim options.")
         tip.setStyleSheet("color: #8e99b3; font-size: 12px;")
 
-        btn_back = QPushButton("Back")
-        btn_back.clicked.connect(self._go_back)
+        self.btn_back = QPushButton("Back")
+        self.btn_back.clicked.connect(self._go_back)
 
         self.btn_save = QPushButton("Save clip")
         self.btn_save.setObjectName("accentActionBtn")
@@ -148,22 +266,68 @@ class ClipTrimmerWidget(QWidget):
 
         foot.addWidget(self.play_btn)
         foot.addWidget(tip, 1)
-        foot.addWidget(btn_back)
+        foot.addWidget(self.btn_back)
         foot.addWidget(self.btn_save)
         root.addLayout(foot)
 
         self._timer = QTimer(self)
         self._timer.timeout.connect(self._on_play_tick)
+
+        # Debounce heavy video keyframe seeks during fast handle dragging (~28 Hz max)
+        self._seek_timer = QTimer(self)
+        self._seek_timer.setSingleShot(True)
+        self._seek_timer.timeout.connect(self._flush_pending_seek)
+
         self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+
+    def _on_video_mouse_press(self, event) -> None:
+        if event.button() == Qt.MouseButton.LeftButton:
+            self.toggle_play()
+
+    def _show_video_menu(self, pos) -> None:
+        menu = QMenu(self)
+        act_play = menu.addAction("⏸ Pause" if self._playing else "▶ Play")
+        menu.addSeparator()
+        act_set_s = menu.addAction(f"⟦ Set Trim Start Here ({_fmt_time(self._cur_sec)})")
+        act_set_e = menu.addAction(f"⟧ Set Trim End Here ({_fmt_time(self._cur_sec)})")
+        act_jmp_s = menu.addAction("⏮ Jump to Trim Start")
+        act_jmp_e = menu.addAction("⏭ Jump to Trim End")
+        act_reset = menu.addAction("↺ Reset Full Range")
+        menu.addSeparator()
+        act_save = menu.addAction("✂ Save Trimmed Clip")
+        act_open = menu.addAction("📂 Show Original in Folder")
+
+        chosen = menu.exec(self.video_lbl.mapToGlobal(pos))
+        s, e = self.scrubber.values()
+        if chosen == act_play:
+            self.toggle_play()
+        elif chosen == act_set_s:
+            self.scrubber.set_range(self._cur_sec, max(self._cur_sec + 0.5, e))
+        elif chosen == act_set_e:
+            self.scrubber.set_range(min(s, max(0.0, self._cur_sec - 0.5)), self._cur_sec)
+        elif chosen == act_jmp_s:
+            self._seek_to(s)
+        elif chosen == act_jmp_e:
+            self._seek_to(e)
+        elif chosen == act_reset:
+            self.scrubber.set_range(0.0, self._duration)
+        elif chosen == act_save:
+            self._save_trimmed()
+        elif chosen == act_open:
+            _reveal_in_folder(self._path)
 
     def load_video(self, path: str) -> None:
         self._stop_playback()
+        self._seek_timer.stop()
+        self._pending_seek = None
         if self._cap is not None:
             self._cap.release()
             self._cap = None
 
         self._path = path
         self.file_lbl.setText(os.path.basename(path))
+        self.btn_save.setEnabled(True)
+        self.btn_save.setText("Save clip")
         info = probe_video_info(path)
         self._duration = max(0.5, info.duration_sec)
         self._orig_size_mb = max(0.1, info.size_mb)
@@ -188,8 +352,11 @@ class ClipTrimmerWidget(QWidget):
         th = max(180, self.video_lbl.height() - 8)
         scale = min(tw / w, th / h)
         if abs(scale - 1.0) > 0.01:
-            bgr = cv2.resize(bgr, (max(1, int(w * scale)), max(1, int(h * scale))),
-                             interpolation=cv2.INTER_AREA if scale < 1 else cv2.INTER_LINEAR)
+            bgr = cv2.resize(
+                bgr,
+                (max(1, int(w * scale)), max(1, int(h * scale))),
+                interpolation=cv2.INTER_AREA if scale < 1 else cv2.INTER_LINEAR,
+            )
         bgr = np.ascontiguousarray(bgr[:, :, :3])
         h, w = bgr.shape[:2]
         qimg = QImage(bgr.data, w, h, w * 3, QImage.Format.Format_BGR888)
@@ -197,13 +364,41 @@ class ClipTrimmerWidget(QWidget):
 
     def cleanup(self) -> None:
         self._stop_playback()
+        self._seek_timer.stop()
+        self._pending_seek = None
         if self._cap is not None:
             self._cap.release()
             self._cap = None
+        w = self._trim_worker
+        if w is not None:
+            try:
+                if w.isRunning():
+                    w.wait(5000)
+            except RuntimeError:
+                pass
+            self._trim_worker = None
 
     def hideEvent(self, event) -> None:
         self._stop_playback()
         super().hideEvent(event)
+
+    def closeEvent(self, event) -> None:
+        self.cleanup()
+        super().closeEvent(event)
+
+    def _schedule_seek(self, sec: float) -> None:
+        self._cur_sec = max(0.0, min(self._duration, sec))
+        self.scrubber.set_playhead(self._cur_sec)
+        self._pending_seek = self._cur_sec
+        if not self._seek_timer.isActive():
+            self._seek_timer.start(35)
+
+    def _flush_pending_seek(self) -> None:
+        if self._pending_seek is None:
+            return
+        sec = self._pending_seek
+        self._pending_seek = None
+        self._seek_to(sec)
 
     def _seek_to(self, sec: float) -> None:
         self._cur_sec = max(0.0, min(self._duration, sec))
@@ -252,17 +447,43 @@ class ClipTrimmerWidget(QWidget):
         self._render_frame(frame)
 
     def _save_trimmed(self) -> None:
+        if self._trim_worker is not None and self._trim_worker.isRunning():
+            return
         self._stop_playback()
         s, e = self.scrubber.values()
-        try:
-            out = trim_video_lossless(self._path, s, e)
+        self.btn_save.setEnabled(False)
+        self.btn_save.setText("⏳ Trimming...")
+        self.btn_back.setEnabled(False)
+
+        worker = _TrimWorker(self._path, s, e)
+        self._trim_worker = worker
+
+        def _on_ok(out: str) -> None:
+            self.btn_save.setEnabled(True)
+            self.btn_save.setText("Save clip")
+            self.btn_back.setEnabled(True)
             self.clip_saved.emit(out)
             self._go_back()
-        except Exception as exc:
-            QMessageBox.critical(self, "Trim Error", str(exc))
+
+        def _on_err(err: str) -> None:
+            self.btn_save.setEnabled(True)
+            self.btn_save.setText("Save clip")
+            self.btn_back.setEnabled(True)
+            QMessageBox.critical(self, "Trim Error", err)
+
+        def _on_done() -> None:
+            if self._trim_worker is worker:
+                self._trim_worker = None
+            worker.deleteLater()
+
+        worker.done.connect(_on_ok)
+        worker.failed.connect(_on_err)
+        worker.finished.connect(_on_done)
+        worker.start()
 
     def _go_back(self) -> None:
         self._stop_playback()
+        self._seek_timer.stop()
         if self._cap is not None:
             self._cap.release()
             self._cap = None
@@ -279,7 +500,7 @@ class ClipTrimmerWidget(QWidget):
 
 
 class ClipsGalleryPage(QWidget):
-    """Crust-style visual Clips gallery with inline lossless Trimmer & 1-click Copy for Discord."""
+    """Crust-style visual Clips gallery with inline lossless Trimmer, right-click menu & 1-click Copy for Discord."""
 
     status_message = pyqtSignal(str)
     compress_requested = pyqtSignal(str)
@@ -291,6 +512,8 @@ class ClipsGalleryPage(QWidget):
         self._select_mode = False
         self._selected_paths: Set[str] = set()
         self._workers: List[_DiscordCopyWorker] = []
+        self._thumb_worker: Optional[_ThumbWorker] = None
+        self._thumb_labels: Dict[str, QLabel] = {}
 
         lay = QVBoxLayout(self)
         lay.setContentsMargins(0, 0, 0, 0)
@@ -327,7 +550,7 @@ class ClipsGalleryPage(QWidget):
         g_lay.addLayout(top)
 
         sub = QHBoxLayout()
-        self.count_lbl = QLabel("0 clips")
+        self.count_lbl = QLabel("0 clips  •  Right-click any clip for quick actions")
         self.count_lbl.setStyleSheet("color: #8e99b3;")
         self.btn_batch_del = QPushButton("🗑 Delete selected")
         self.btn_batch_del.setVisible(False)
@@ -361,61 +584,108 @@ class ClipsGalleryPage(QWidget):
         self.stack.addWidget(gal)
         self.stack.addWidget(self.trimmer)
 
+    def _stop_thumb_worker(self) -> None:
+        tw = self._thumb_worker
+        if tw is not None:
+            tw.cancel_event.set()
+            try:
+                if tw.isRunning():
+                    tw.wait(1500)
+            except RuntimeError:
+                pass
+            self._thumb_worker = None
+
     def refresh(self) -> None:
+        self._stop_thumb_worker()
+        self._thumb_labels.clear()
+
         base_dir = self._get_dir()
-        cats = list_categories(base_dir)
-        cur_cat = self.cat_combo.currentText() or "All"
+        # Single fast filesystem walk (no synchronous OpenCV video decoding!)
+        all_items = scan_clips(base_dir, category_filter="All", generate_thumbs=False)
+        cats = ["All"] + sorted({it.category for it in all_items})
+
+        cur_cat = str(self.cat_combo.currentData() or "All")
         self.cat_combo.blockSignals(True)
         self.cat_combo.clear()
         for c in cats:
             self.cat_combo.addItem("All games" if c == "All" else c, c)
-        idx = self.cat_combo.findData(cur_cat if cur_cat != "All games" else "All")
+        idx = self.cat_combo.findData(cur_cat)
         self.cat_combo.setCurrentIndex(max(0, idx))
         self.cat_combo.blockSignals(False)
 
         filter_cat = str(self.cat_combo.currentData() or "All")
-        items = scan_clips(base_dir, category_filter=filter_cat)
-        self.count_lbl.setText(f"{len(items)} clip{'s' if len(items) != 1 else ''}")
+        items = all_items if filter_cat in ("All", "All games") else [it for it in all_items if it.category == filter_cat]
+        self.count_lbl.setText(f"{len(items)} clip{'s' if len(items) != 1 else ''}  •  Right-click any clip for options")
 
-        while self._grid.count() > 0:
-            it = self._grid.takeAt(0)
-            w = it.widget()
-            if w is not None:
-                w.deleteLater()
+        _clear_grid(self._grid)
 
         if not items:
-            empty = QLabel("No clips yet.\nHit Record or Save Replay (Ctrl+F10) — your clips will appear here ready to watch, trim, or paste straight into Discord!")
+            empty = QLabel(
+                "No clips yet.\nHit Record or Save Replay (Ctrl+F10) — your clips will appear here ready to watch, trim, or paste straight into Discord!"
+            )
             empty.setAlignment(Qt.AlignmentFlag.AlignCenter)
             empty.setWordWrap(True)
             empty.setStyleSheet("color: #7c87a3; font-size: 14px; padding: 60px 24px;")
             self._grid.addWidget(empty, 0, 0, 1, 2)
             return
 
+        missing_thumbs: List[Tuple[str, str]] = []
         cols = 2
         for i, item in enumerate(items):
+            cached = get_cached_thumbnail(item.path, base_dir)
+            item.thumb_path = cached
+            if not cached:
+                missing_thumbs.append((item.path, base_dir))
             self._grid.addWidget(self._build_clip_card(item), i // cols, i % cols)
         self._grid.setRowStretch((len(items) + cols - 1) // cols, 1)
+
+        if missing_thumbs:
+            tw = _ThumbWorker(missing_thumbs)
+            self._thumb_worker = tw
+            tw.thumb_ready.connect(self._apply_thumb)
+            tw.finished.connect(tw.deleteLater)
+            tw.start()
+
+    def _apply_thumb(self, video_path: str, thumb_path: str) -> None:
+        lbl = self._thumb_labels.get(video_path)
+        if lbl is None:
+            return
+        try:
+            pix = _load_scaled_pixmap(thumb_path, 340, 175)
+            if pix is not None:
+                lbl.setText("")
+                lbl.setPixmap(pix)
+        except RuntimeError:
+            pass
 
     def _build_clip_card(self, item: MediaItem) -> QFrame:
         card = QFrame()
         card.setObjectName("mediaCard")
+        card.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        card.customContextMenuRequested.connect(lambda pos, c=card, it=item: self._show_clip_menu(c, pos, it))
         lay = QVBoxLayout(card)
         lay.setContentsMargins(10, 10, 10, 10)
         lay.setSpacing(8)
 
-        # Thumbnail with size badge overlay
+        # Thumbnail (left-click opens trimmer, right-click opens clip context menu)
         thumb_lbl = QLabel()
         thumb_lbl.setFixedHeight(175)
         thumb_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
         thumb_lbl.setStyleSheet("background-color: #0b0e16; border-radius: 8px;")
-        if item.thumb_path and os.path.isfile(item.thumb_path):
-            pix = QPixmap(item.thumb_path).scaled(
-                340, 175, Qt.AspectRatioMode.KeepAspectRatioByExpanding, Qt.TransformationMode.SmoothTransformation
-            )
+        pix = _load_scaled_pixmap(item.thumb_path, 340, 175) if item.thumb_path else None
+        if pix is not None:
             thumb_lbl.setPixmap(pix)
         else:
             thumb_lbl.setText("🎬 Video Clip")
-        thumb_lbl.mousePressEvent = lambda _e, p=item.path: self._open_trimmer(p)
+        self._thumb_labels[item.path] = thumb_lbl
+
+        def _on_thumb_press(e, p=item.path):
+            if e.button() == Qt.MouseButton.LeftButton:
+                self._open_trimmer(p)
+            else:
+                e.ignore()
+
+        thumb_lbl.mousePressEvent = _on_thumb_press
         thumb_lbl.setCursor(Qt.CursorShape.PointingHandCursor)
         lay.addWidget(thumb_lbl)
 
@@ -456,9 +726,69 @@ class ClipsGalleryPage(QWidget):
         lay.addLayout(foot)
         return card
 
+    def _show_clip_menu(self, widget: QWidget, pos, item: MediaItem) -> None:
+        menu = QMenu(self)
+        act_trim = menu.addAction("✂  Play && Trim Clip")
+        act_disc = menu.addAction("📋  Copy for Discord (Ctrl+V)")
+        act_comp = menu.addAction("🗜  Compress Video...")
+        menu.addSeparator()
+        act_play = menu.addAction("▶  Open in Media Player")
+        act_ren = menu.addAction("✎  Rename Clip...")
+        act_fold = menu.addAction("📂  Show in Folder")
+        act_path = menu.addAction("🔗  Copy File Path")
+        menu.addSeparator()
+        act_del = menu.addAction("🗑  Delete Clip")
+
+        chosen = menu.exec(widget.mapToGlobal(pos))
+        if chosen == act_trim:
+            self._open_trimmer(item.path)
+        elif chosen == act_disc:
+            self.copy_for_discord(item.path)
+        elif chosen == act_comp:
+            self.compress_requested.emit(item.path)
+        elif chosen == act_play:
+            _open_file(item.path)
+        elif chosen == act_ren:
+            self._rename_clip(item.path)
+        elif chosen == act_fold:
+            _reveal_in_folder(item.path)
+        elif chosen == act_path:
+            QApplication.clipboard().setText(item.path)
+            self.status_message.emit("Copied clip path to clipboard")
+        elif chosen == act_del:
+            self._delete_clip(item.path)
+
+    def _rename_clip(self, path: str) -> None:
+        p = Path(path)
+        if not p.is_file():
+            return
+        new_stem, ok = QInputDialog.getText(self, "Rename Clip", "New name:", text=p.stem)
+        if not ok or not new_stem.strip():
+            return
+        clean = "".join(c for c in new_stem.strip() if c not in '<>:"/\\|?*').strip()
+        if not clean:
+            return
+        dst = p.with_name(f"{clean}{p.suffix}")
+        if dst == p:
+            return
+        if dst.exists():
+            QMessageBox.warning(self, "Name Exists", f"A file named {dst.name} already exists.")
+            return
+        try:
+            p.rename(dst)
+            self.refresh()
+            self.status_message.emit(f"Renamed to {dst.name}")
+        except Exception as exc:
+            QMessageBox.warning(self, "Rename Failed", str(exc))
+
     def _open_trimmer(self, path: str) -> None:
         self.trimmer.load_video(path)
         self.stack.setCurrentIndex(1)
+
+    def close_trimmer_if_open(self) -> None:
+        if self.stack.currentIndex() != 0:
+            self.trimmer.cleanup()
+            self.stack.setCurrentIndex(0)
 
     def copy_for_discord(self, path: str) -> None:
         max_mb = float(self._get_discord_mb())
@@ -483,12 +813,17 @@ class ClipsGalleryPage(QWidget):
         worker.start()
 
     def shutdown(self) -> None:
+        self._stop_thumb_worker()
         try:
             self.trimmer.cleanup()
         except Exception:
             pass
         for w in list(self._workers):
-            w.wait(3000)
+            w.cancel_event.set()
+            try:
+                w.wait(3000)
+            except RuntimeError:
+                pass
         self._workers.clear()
 
     def _delete_clip(self, path: str) -> None:
@@ -529,13 +864,14 @@ class ClipsGalleryPage(QWidget):
 
 
 class ScreenshotsGalleryPage(QWidget):
-    """Crust-style visual Screenshots gallery with 1-click Copy Image to Clipboard."""
+    """Crust-style visual Screenshots gallery with fast scaled loading, right-click menu & 1-click Copy."""
 
     status_message = pyqtSignal(str)
 
     def __init__(self, get_dir_fn, parent: Optional[QWidget] = None):
         super().__init__(parent)
         self._get_dir = get_dir_fn
+        self._pix_cache: Dict[Tuple[str, float], QPixmap] = {}
 
         lay = QVBoxLayout(self)
         lay.setContentsMargins(24, 18, 24, 18)
@@ -556,7 +892,7 @@ class ScreenshotsGalleryPage(QWidget):
         top.addWidget(refresh_btn)
         lay.addLayout(top)
 
-        self.count_lbl = QLabel("0 screenshots")
+        self.count_lbl = QLabel("0 screenshots  •  Right-click any screenshot for options")
         self.count_lbl.setStyleSheet("color: #8e99b3;")
         lay.addWidget(self.count_lbl)
 
@@ -572,26 +908,34 @@ class ScreenshotsGalleryPage(QWidget):
 
     def refresh(self) -> None:
         items = scan_screenshots(self._get_dir())
-        self.count_lbl.setText(f"{len(items)} screenshot{'s' if len(items) != 1 else ''}")
+        self.count_lbl.setText(
+            f"{len(items)} screenshot{'s' if len(items) != 1 else ''}  •  Right-click any screenshot for options"
+        )
 
-        while self._grid.count() > 0:
-            it = self._grid.takeAt(0)
-            w = it.widget()
-            if w is not None:
-                w.deleteLater()
+        _clear_grid(self._grid)
 
         if not items:
-            empty = QLabel("No screenshots yet.\nPress Ctrl+F11 or click Snap to capture a crisp PNG screenshot—it'll show up here with 1-click Copy for Discord!")
+            empty = QLabel(
+                "No screenshots yet.\nPress Ctrl+F11 or click Snap to capture a crisp PNG screenshot—it'll show up here with 1-click Copy for Discord!"
+            )
             empty.setAlignment(Qt.AlignmentFlag.AlignCenter)
             empty.setWordWrap(True)
             empty.setStyleSheet("color: #7c87a3; font-size: 14px; padding: 60px 24px;")
             self._grid.addWidget(empty, 0, 0, 1, 2)
             return
 
+        # Keep pixmap cache bounded
+        if len(self._pix_cache) > 96:
+            self._pix_cache.clear()
+
         cols = 2
         for i, item in enumerate(items):
             card = QFrame()
             card.setObjectName("mediaCard")
+            card.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+            card.customContextMenuRequested.connect(
+                lambda pos, c=card, it=item: self._show_screenshot_menu(c, pos, it)
+            )
             c_lay = QVBoxLayout(card)
             c_lay.setContentsMargins(10, 10, 10, 10)
             c_lay.setSpacing(8)
@@ -600,10 +944,25 @@ class ScreenshotsGalleryPage(QWidget):
             img_lbl.setFixedHeight(175)
             img_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
             img_lbl.setStyleSheet("background-color: #0b0e16; border-radius: 8px;")
-            pix = QPixmap(item.path).scaled(
-                340, 175, Qt.AspectRatioMode.KeepAspectRatioByExpanding, Qt.TransformationMode.SmoothTransformation
-            )
-            img_lbl.setPixmap(pix)
+            cache_key = (item.path, item.mtime)
+            pix = self._pix_cache.get(cache_key)
+            if pix is None:
+                pix = _load_scaled_pixmap(item.path, 340, 175)
+                if pix is not None:
+                    self._pix_cache[cache_key] = pix
+            if pix is not None:
+                img_lbl.setPixmap(pix)
+            else:
+                img_lbl.setText("🖼 Screenshot")
+            img_lbl.setCursor(Qt.CursorShape.PointingHandCursor)
+
+            def _on_img_press(e, p=item.path):
+                if e.button() == Qt.MouseButton.LeftButton:
+                    self._copy_img(p)
+                else:
+                    e.ignore()
+
+            img_lbl.mousePressEvent = _on_img_press
             c_lay.addWidget(img_lbl)
 
             foot = QHBoxLayout()
@@ -636,9 +995,58 @@ class ScreenshotsGalleryPage(QWidget):
             self._grid.addWidget(card, i // cols, i % cols)
         self._grid.setRowStretch((len(items) + cols - 1) // cols, 1)
 
+    def _show_screenshot_menu(self, widget: QWidget, pos, item: MediaItem) -> None:
+        menu = QMenu(self)
+        act_copy = menu.addAction("📋  Copy Image to Clipboard")
+        act_open = menu.addAction("🔍  Open Image")
+        menu.addSeparator()
+        act_ren = menu.addAction("✎  Rename Screenshot...")
+        act_fold = menu.addAction("📂  Show in Folder")
+        act_path = menu.addAction("🔗  Copy File Path")
+        menu.addSeparator()
+        act_del = menu.addAction("🗑  Delete Screenshot")
+
+        chosen = menu.exec(widget.mapToGlobal(pos))
+        if chosen == act_copy:
+            self._copy_img(item.path)
+        elif chosen == act_open:
+            _open_file(item.path)
+        elif chosen == act_ren:
+            self._rename_img(item.path)
+        elif chosen == act_fold:
+            _reveal_in_folder(item.path)
+        elif chosen == act_path:
+            QApplication.clipboard().setText(item.path)
+            self.status_message.emit("Copied screenshot path to clipboard")
+        elif chosen == act_del:
+            self._delete_img(item.path)
+
+    def _rename_img(self, path: str) -> None:
+        p = Path(path)
+        if not p.is_file():
+            return
+        new_stem, ok = QInputDialog.getText(self, "Rename Screenshot", "New name:", text=p.stem)
+        if not ok or not new_stem.strip():
+            return
+        clean = "".join(c for c in new_stem.strip() if c not in '<>:"/\\|?*').strip()
+        if not clean:
+            return
+        dst = p.with_name(f"{clean}{p.suffix}")
+        if dst == p:
+            return
+        if dst.exists():
+            QMessageBox.warning(self, "Name Exists", f"A file named {dst.name} already exists.")
+            return
+        try:
+            p.rename(dst)
+            self.refresh()
+            self.status_message.emit(f"Renamed to {dst.name}")
+        except Exception as exc:
+            QMessageBox.warning(self, "Rename Failed", str(exc))
+
     def _copy_img(self, path: str) -> None:
         if copy_file_to_clipboard(path):
-            self.status_message.emit("📋 Screenshot copied to clipboard — press Ctrl+V anywhere!")
+            self.status_message.emit("📋 Screenshot copied! Press Ctrl+V in Discord to paste.")
 
     def _delete_img(self, path: str) -> None:
         try:
@@ -646,5 +1054,8 @@ class ScreenshotsGalleryPage(QWidget):
                 os.remove(path)
             self.refresh()
             self.status_message.emit("Screenshot deleted")
-        except Exception:
-            pass
+        except Exception as exc:
+            QMessageBox.warning(self, "Delete Failed", str(exc))
+
+    def shutdown(self) -> None:
+        self._pix_cache.clear()

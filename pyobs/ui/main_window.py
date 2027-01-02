@@ -3,15 +3,17 @@
 from __future__ import annotations
 
 import copy
+import functools
 import os
 import subprocess
 import sys
 from datetime import datetime
-from typing import Any, Dict, List, Optional
+from pathlib import Path
+from typing import Any, Callable, Dict, List, Optional
 
 import cv2
 import psutil
-from PyQt6.QtCore import QSize, Qt, QTimer, pyqtSignal
+from PyQt6.QtCore import QSize, Qt, QThread, QTimer, pyqtSignal
 from PyQt6.QtGui import QAction, QColor, QIcon, QKeySequence, QPainter, QPixmap, QShortcut
 from PyQt6.QtWidgets import (
     QApplication,
@@ -60,7 +62,7 @@ from pyobs.models import (
 from pyobs.persistence import default_recordings_dir, load_project, save_project
 from pyobs.ui.audio_mixer_widget import StereoVUMeterWidget
 from pyobs.ui.canvas import BroadcastCanvasWidget
-from pyobs.ui.clips_page import ClipsGalleryPage, ScreenshotsGalleryPage
+from pyobs.ui.clips_page import ClipsGalleryPage, ScreenshotsGalleryPage, _open_folder
 from pyobs.ui.dialogs import AddSourceDialog, FiltersDialog, SettingsDialog, SourcePropertiesDialog
 from pyobs.ui.pages import (
     AppSettingsPage,
@@ -70,6 +72,23 @@ from pyobs.ui.pages import (
 )
 from pyobs.ui.panels import VideoCompressorDialog
 from pyobs.ui.theme import get_theme_qss
+
+
+class _BgTaskWorker(QThread):
+    """Generic background worker so stopping recordings/streams and saving replays never stall the UI."""
+
+    succeeded = pyqtSignal(object)
+    failed = pyqtSignal(str)
+
+    def __init__(self, fn: Callable[[], Any]):
+        super().__init__()
+        self._fn = fn
+
+    def run(self) -> None:
+        try:
+            self.succeeded.emit(self._fn())
+        except Exception as exc:
+            self.failed.emit(str(exc))
 
 
 TRANSITION_LABELS = [
@@ -94,9 +113,9 @@ def _format_hms(seconds: float) -> str:
     return f"{h:02d}:{m:02d}:{s:02d}"
 
 
+@functools.lru_cache(maxsize=1)
 def _make_app_icon() -> QIcon:
     import sys as _sys
-    from pathlib import Path
 
     candidates = []
     meipass = getattr(_sys, "_MEIPASS", None)
@@ -218,9 +237,11 @@ class MainWindow(QMainWindow):
         self._undo_stack: List[Dict[str, Any]] = []
         self._redo_stack: List[Dict[str, Any]] = []
         self._tray: Optional[QSystemTrayIcon] = None
+        self._bg_workers: List[_BgTaskWorker] = []
 
         self._proc_monitor = psutil.Process(os.getpid())
         self._proc_monitor.cpu_percent(interval=None)
+        self._cpu_cores: int = max(1, psutil.cpu_count() or 1)
         self._last_cpu_pct: float = 0.0
         self._cpu_tick: int = 0
 
@@ -243,6 +264,20 @@ class MainWindow(QMainWindow):
         self._ui_timer = QTimer(self)
         self._ui_timer.timeout.connect(self._on_ui_tick)
         self._ui_timer.start(33)
+
+    def _run_bg_task(self, fn: Callable[[], Any], on_ok: Callable[[Any], None], on_err: Callable[[str], None]) -> None:
+        worker = _BgTaskWorker(fn)
+        self._bg_workers.append(worker)
+        worker.succeeded.connect(on_ok)
+        worker.failed.connect(on_err)
+
+        def _cleanup() -> None:
+            if worker in self._bg_workers:
+                self._bg_workers.remove(worker)
+            worker.deleteLater()
+
+        worker.finished.connect(_cleanup)
+        worker.start()
 
     # ------------------------------------------------------------------
     # Crust-inspired Left Sidebar + Clean Stacked Pages Shell
@@ -311,8 +346,10 @@ class MainWindow(QMainWindow):
 
         self.btn_voice_pill = QPushButton("🎙 Voice FX: Off")
         self.btn_voice_pill.setObjectName("voicePillOff")
-        self.btn_voice_pill.setToolTip("Click to toggle Voice Changer ON / OFF")
+        self.btn_voice_pill.setToolTip("Left-click to toggle ON/OFF • Right-click to pick any of the 12 voices")
         self.btn_voice_pill.clicked.connect(self.toggle_voice_changer)
+        self.btn_voice_pill.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.btn_voice_pill.customContextMenuRequested.connect(self._show_voice_pill_menu)
         sf_lay.addWidget(self.btn_voice_pill)
 
         self.master_meter = StereoVUMeterWidget()
@@ -386,7 +423,7 @@ class MainWindow(QMainWindow):
         toast_bar.setStyleSheet("background-color: #0d101a; border-top: 1px solid #222a3d;")
         t_lay = QHBoxLayout(toast_bar)
         t_lay.setContentsMargins(18, 0, 18, 0)
-        self.lbl_status_msg = QLabel("Ready — press Ctrl+F10 to save replay, Ctrl+F9 to record, Ctrl+F7 to copy for Discord")
+        self.lbl_status_msg = QLabel("Ready — right-click anything for quick options • Ctrl+F10 replay • Ctrl+F9 record • Ctrl+F7 Discord copy")
         self.lbl_status_msg.setStyleSheet("color: #8e99b3; font-size: 11px; background: transparent;")
         self.lbl_live = QLabel("● OFFLINE")
         self.lbl_live.setStyleSheet("color: #6b7285; font-size: 11px; font-weight: 700; background: transparent;")
@@ -473,6 +510,7 @@ class MainWindow(QMainWindow):
         self.preview_canvas.source_selected.connect(self._on_canvas_source_selected)
         self.preview_canvas.source_transformed.connect(self._on_canvas_source_transformed)
         self.preview_canvas.action_requested.connect(self._handle_source_action)
+        self.preview_canvas.canvas_action_requested.connect(self._handle_canvas_action)
         prev_lay.addWidget(self.preview_canvas, 1)
 
         self.studio_mid_panel = QFrame()
@@ -520,7 +558,10 @@ class MainWindow(QMainWindow):
 
         self.btn_record = QPushButton("⏺  Record")
         self.btn_record.setObjectName("accentActionBtn")
+        self.btn_record.setToolTip("Start / stop recording (Ctrl+F9) • Right-click for folder & quality presets")
         self.btn_record.clicked.connect(self.toggle_recording)
+        self.btn_record.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.btn_record.customContextMenuRequested.connect(self._show_record_btn_menu)
 
         self.btn_pause_rec = QPushButton("⏸")
         self.btn_pause_rec.setObjectName("toolBtn")
@@ -529,7 +570,10 @@ class MainWindow(QMainWindow):
         self.btn_pause_rec.clicked.connect(self._toggle_pause_recording)
 
         self.btn_replay = QPushButton(f"⏪  Replay ({self.project.recording.replay_buffer_seconds}s)")
+        self.btn_replay.setToolTip("Start / save instant replay (Ctrl+F10) • Right-click to pick replay length")
         self.btn_replay.clicked.connect(self.handle_replay_button)
+        self.btn_replay.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.btn_replay.customContextMenuRequested.connect(self._show_replay_btn_menu)
 
         self.btn_stop_replay = QPushButton("✕")
         self.btn_stop_replay.setObjectName("toolBtn")
@@ -584,8 +628,11 @@ class MainWindow(QMainWindow):
 
         self.scenes_list = QListWidget()
         self.scenes_list.setMaximumHeight(140)
+        self.scenes_list.setToolTip("Click to switch scene • Right-click to rename, duplicate, reorder, or delete")
         self.scenes_list.itemClicked.connect(self._on_scene_clicked)
         self.scenes_list.itemDoubleClicked.connect(self._on_scene_double_clicked)
+        self.scenes_list.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.scenes_list.customContextMenuRequested.connect(self._show_scenes_context_menu)
         d_lay.addWidget(self.scenes_list)
 
         # Quick transition row
@@ -619,10 +666,13 @@ class MainWindow(QMainWindow):
         self.sources_list = QListWidget()
         self.sources_list.setObjectName("sourcesList")
         self.sources_list.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.sources_list.setToolTip("Double-click for properties • Right-click any layer for effects, transform, order & more")
         self.sources_list.currentRowChanged.connect(self._on_source_row_changed)
         self.sources_list.itemDoubleClicked.connect(
             lambda _: self._handle_source_action("properties", self._selected_source_id)
         )
+        self.sources_list.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.sources_list.customContextMenuRequested.connect(self._show_sources_context_menu)
         d_lay.addWidget(self.sources_list, 1)
 
         ly_btns = QHBoxLayout()
@@ -676,6 +726,8 @@ class MainWindow(QMainWindow):
         self.raise_()
 
     def _switch_page(self, index: int) -> None:
+        if index != 1:
+            self.clips_page.close_trimmer_if_open()
         self.pages.setCurrentIndex(index)
         if 0 <= index < len(self._nav_buttons):
             self._nav_buttons[index].setChecked(True)
@@ -685,6 +737,10 @@ class MainWindow(QMainWindow):
             self.screenshots_page.refresh()
         elif index == 4:
             self.recording_page.sync_from_project()
+        elif index == 5:
+            self.hotkeys_page.sync_from_project()
+        elif index == 6:
+            self.settings_page.sync_from_project()
 
     def _set_status(self, msg: str) -> None:
         self.lbl_status_msg.setText(msg)
@@ -980,6 +1036,267 @@ class MainWindow(QMainWindow):
             self.compositor.trigger_transition(sc.id)
         self._refresh_all_ui()
 
+    def _show_scenes_context_menu(self, pos) -> None:
+        item = self.scenes_list.itemAt(pos)
+        menu = QMenu(self)
+        if item is None:
+            act_new = menu.addAction("+  New Scene...")
+            chosen = menu.exec(self.scenes_list.mapToGlobal(pos))
+            if chosen == act_new:
+                self._add_scene()
+            return
+
+        sid = str(item.data(Qt.ItemDataRole.UserRole))
+        idx = next((i for i, s in enumerate(self.project.scenes) if s.id == sid), -1)
+        if idx < 0:
+            return
+        sc = self.project.scenes[idx]
+
+        act_switch = menu.addAction("▶  Switch to Scene")
+        menu.addSeparator()
+        act_new = menu.addAction("+  New Scene...")
+        act_dup = menu.addAction("⧉  Duplicate Scene")
+        act_ren = menu.addAction("✎  Rename Scene...")
+        menu.addSeparator()
+        act_up = menu.addAction("▲  Move Up")
+        act_dn = menu.addAction("▼  Move Down")
+        act_up.setEnabled(idx > 0)
+        act_dn.setEnabled(idx < len(self.project.scenes) - 1)
+        menu.addSeparator()
+        act_del = menu.addAction("🗑  Delete Scene")
+        act_del.setEnabled(len(self.project.scenes) > 1)
+
+        chosen = menu.exec(self.scenes_list.mapToGlobal(pos))
+        if chosen == act_switch:
+            self._on_scene_clicked(item)
+        elif chosen == act_new:
+            self._add_scene()
+        elif chosen == act_dup:
+            self._push_undo_state()
+            d = copy.deepcopy(sc.to_dict())
+            d.pop("id", None)
+            d["name"] = f"{sc.name} (Copy)"
+            for sdict in d.get("sources", []):
+                sdict.pop("id", None)
+            dup = SceneConfig.from_dict(d)
+            self.project.scenes.insert(idx + 1, dup)
+            self._refresh_all_ui()
+            self._set_status(f"Duplicated scene → {dup.name}")
+        elif chosen == act_ren:
+            new_name, ok = QInputDialog.getText(self, "Rename Scene", "Scene name:", text=sc.name)
+            if ok and new_name.strip():
+                self._push_undo_state()
+                sc.name = new_name.strip()
+                self._refresh_scenes_list()
+        elif chosen == act_up and idx > 0:
+            self._push_undo_state()
+            self.project.scenes[idx], self.project.scenes[idx - 1] = self.project.scenes[idx - 1], self.project.scenes[idx]
+            self._refresh_scenes_list()
+        elif chosen == act_dn and idx < len(self.project.scenes) - 1:
+            self._push_undo_state()
+            self.project.scenes[idx], self.project.scenes[idx + 1] = self.project.scenes[idx + 1], self.project.scenes[idx]
+            self._refresh_scenes_list()
+        elif chosen == act_del and len(self.project.scenes) > 1:
+            self._push_undo_state()
+            self.project.scenes.pop(idx)
+            fallback_id = self.project.scenes[max(0, idx - 1)].id
+            if self.project.active_program_scene_id == sid:
+                self.project.active_program_scene_id = fallback_id
+            if self.project.active_preview_scene_id == sid:
+                self.project.active_preview_scene_id = fallback_id
+            self.compositor.prune_unused_sources()
+            self._refresh_all_ui()
+
+    def _show_sources_context_menu(self, pos) -> None:
+        item = self.sources_list.itemAt(pos)
+        menu = QMenu(self)
+        if item is None:
+            def _add_c(parent_menu: QMenu, label: str, key: str) -> None:
+                act = QAction(label, menu)
+                act.triggered.connect(lambda: self._handle_canvas_action(key))
+                parent_menu.addAction(act)
+
+            _add_c(menu, "+  Add Source...", "add_source")
+            q_menu = menu.addMenu("⚡  Quick Add Layer")
+            _add_c(q_menu, "🖥  Display / Screen Capture", "quick_add:screen")
+            _add_c(q_menu, "📷  Webcam / Camera", "quick_add:webcam")
+            _add_c(q_menu, "▶  Video / Starting Soon", "quick_add:media")
+            _add_c(q_menu, "T  Text Overlay", "quick_add:text")
+            _add_c(q_menu, "🖼  Image / Logo", "quick_add:image")
+            menu.exec(self.sources_list.mapToGlobal(pos))
+            return
+
+        sid = str(item.data(Qt.ItemDataRole.UserRole))
+        self._selected_source_id = sid
+        self.sources_list.setCurrentItem(item)
+        scene = self._editable_scene()
+        src = next((s for s in scene.sources if s.id == sid), None) if scene else None
+        if src is None:
+            return
+
+        def _add(parent_menu: QMenu, label: str, action_key: str) -> None:
+            act = QAction(label, menu)
+            act.triggered.connect(lambda: self._handle_source_action(action_key, sid))
+            parent_menu.addAction(act)
+
+        _add(menu, "⚙  Properties...", "properties")
+        _add(menu, "✨  Filters && Effects...", "filters")
+        fx_menu = menu.addMenu("⚡  Quick Add Effect")
+        _add(fx_menu, "🟩  Green Screen (Chroma Key)", "quick_filter:chroma_key")
+        _add(fx_menu, "⭕  Circle / Rounded Cam Mask", "quick_filter:shape_mask")
+        _add(fx_menu, "🎨  Color Correction", "quick_filter:color_correction")
+        _add(fx_menu, "🌫  Background Blur", "quick_filter:bg_blur")
+        _add(fx_menu, "🎬  Cinematic Vignette", "quick_filter:vignette")
+        _add(menu, "✎  Rename Layer...", "rename")
+        menu.addSeparator()
+
+        t_menu = menu.addMenu("📐  Transform")
+        _add(t_menu, "Fit to Screen", "fit_screen")
+        _add(t_menu, "Stretch to Screen", "stretch_screen")
+        _add(t_menu, "Center on Screen", "center_screen")
+        _add(t_menu, "Rotate 90° CW", "rotate_cw")
+        _add(t_menu, "Rotate 90° CCW", "rotate_ccw")
+        _add(t_menu, "Reset Transform", "reset_transform")
+
+        o_menu = menu.addMenu("↕  Order")
+        _add(o_menu, "Move Up", "move_up")
+        _add(o_menu, "Move Down", "move_down")
+        _add(o_menu, "Move to Top", "move_top")
+        _add(o_menu, "Move to Bottom", "move_bottom")
+
+        menu.addSeparator()
+        _add(menu, "🔓  Unlock Layer" if src.locked else "🔒  Lock Layer", "toggle_lock")
+        _add(menu, "🙈  Hide Layer" if src.visible else "👁  Show Layer", "toggle_visible")
+        _add(menu, "⧉  Duplicate Layer", "duplicate")
+        menu.addSeparator()
+        _add(menu, "🗑  Remove Layer", "remove")
+
+        menu.exec(self.sources_list.mapToGlobal(pos))
+
+    def _show_voice_pill_menu(self, pos) -> None:
+        menu = QMenu(self)
+        vc = self.project.voice_changer
+        for pid, label, emoji, _desc, _pitch in VOICE_PRESETS:
+            active = (vc.enabled and vc.preset == pid) or (not vc.enabled and pid == "normal")
+            prefix = "✓ " if active else "   "
+            act = QAction(f"{prefix}{emoji}  {label}", menu)
+
+            def _pick(_checked=False, preset_id=pid):
+                self.project.voice_changer.preset = preset_id
+                self.project.voice_changer.enabled = preset_id != "normal"
+                self.voice_panel.sync_from_config(self.project.voice_changer)
+                self._on_voice_changed()
+
+            act.triggered.connect(_pick)
+            menu.addAction(act)
+        menu.addSeparator()
+        act_test = menu.addAction("▶  Preview Current Voice")
+        act_open = menu.addAction("🎙  Open Voice Changer Page")
+        chosen = menu.exec(self.btn_voice_pill.mapToGlobal(pos))
+        if chosen == act_test:
+            self.mixer.preview_voice_preset(vc.preset)
+        elif chosen == act_open:
+            self._switch_page(3)
+
+    def _show_replay_btn_menu(self, pos) -> None:
+        menu = QMenu(self)
+        cur_s = int(self.project.recording.replay_buffer_seconds)
+        len_menu = menu.addMenu(f"⏱  Replay Length ({cur_s}s)")
+        for sec in (15, 30, 60, 120, 300):
+            lbl = f"{'✓ ' if sec == cur_s else '   '}{sec} seconds"
+            act = QAction(lbl, menu)
+
+            def _set_sec(_c=False, s=sec):
+                self.project.recording.replay_buffer_seconds = s
+                if self.replay_buffer.is_active:
+                    self.replay_buffer.start(self.project.video, s)
+                self.recording_page.sync_from_project()
+                self._update_output_buttons()
+                self._set_status(f"Replay buffer set to {s}s")
+
+            act.triggered.connect(_set_sec)
+            len_menu.addAction(act)
+        menu.addSeparator()
+        act_toggle = menu.addAction("💾  Save Replay Now" if self.replay_buffer.is_active else "▶  Start Replay Buffer")
+        act_off = menu.addAction("✕  Turn Off Replay Buffer")
+        act_off.setEnabled(self.replay_buffer.is_active)
+        act_clips = menu.addAction("▶  Open Clips Gallery")
+        chosen = menu.exec(self.btn_replay.mapToGlobal(pos))
+        if chosen == act_toggle:
+            self.handle_replay_button()
+        elif chosen == act_off:
+            self._stop_replay_buffer()
+        elif chosen == act_clips:
+            self._switch_page(1)
+
+    def _show_record_btn_menu(self, pos) -> None:
+        menu = QMenu(self)
+        q_menu = menu.addMenu("⚡  Quality Mode")
+        cur_q = self.project.video.quality_mode
+        for qk, info in QUALITY_MODE_PRESETS.items():
+            act = QAction(f"{'✓ ' if qk == cur_q else '   '}{info['label']}", menu)
+
+            def _set_q(_c=False, key=qk):
+                self.project.apply_quality_mode(key)
+                self.recording_page.sync_from_project()
+                self._refresh_quality_combo()
+                self._sync_canvas_scene()
+                self._set_status(f"Quality → {QUALITY_MODE_PRESETS.get(key, {}).get('label', key)}")
+
+            act.triggered.connect(_set_q)
+            q_menu.addAction(act)
+        menu.addSeparator()
+        act_fold = menu.addAction("📂  Open Recordings Folder")
+        act_comp = menu.addAction("🗜  Open Video Compressor...")
+        act_rec_pg = menu.addAction("🎚  Recording Settings")
+        chosen = menu.exec(self.btn_record.mapToGlobal(pos))
+        if chosen == act_fold:
+            _open_folder(self.project.recording.output_dir or default_recordings_dir())
+        elif chosen == act_comp:
+            self.open_compressor_dialog(self.outputs.last_recording_path)
+        elif chosen == act_rec_pg:
+            self._switch_page(4)
+
+    def _handle_canvas_action(self, action: str) -> None:
+        if action == "add_source":
+            self._add_source()
+        elif action.startswith("quick_add:"):
+            kind = action.split(":", 1)[1]
+            self._quick_add_source(kind)
+        elif action == "toggle_studio_mode":
+            self.set_studio_mode(not self.project.studio_mode)
+        elif action == "toggle_vertical":
+            new_v = not self.project.video.vertical_mode
+            self.btn_vertical.setChecked(new_v)
+            self._toggle_vertical_mode(new_v)
+        elif action == "take_snapshot":
+            self.take_snapshot()
+        elif action == "save_replay":
+            self.handle_replay_button()
+        elif action == "undo":
+            self.undo()
+        elif action == "redo":
+            self.redo()
+
+    def _quick_add_source(self, type_val: str) -> None:
+        scene = self._editable_scene()
+        if scene is None:
+            return
+        type_map = {
+            "screen": (SourceType.SCREEN, "Display Capture"),
+            "webcam": (SourceType.WEBCAM, "Webcam"),
+            "media": (SourceType.MEDIA, "Video / Starting Soon"),
+            "text": (SourceType.TEXT, "Text Overlay"),
+            "image": (SourceType.IMAGE, "Image / Logo"),
+        }
+        entry = type_map.get(type_val)
+        if entry is None:
+            return
+        stype, base_name = entry
+        count = sum(1 for s in scene.sources if s.source_type == stype.value) + 1
+        name = base_name if count == 1 else f"{base_name} {count}"
+        self._create_and_configure_source(scene, stype, name)
+
     def _on_source_row_changed(self, row: int) -> None:
         item = self.sources_list.item(row)
         self._selected_source_id = str(item.data(Qt.ItemDataRole.UserRole)) if item else ""
@@ -1013,6 +1330,9 @@ class MainWindow(QMainWindow):
         if dlg.exec() != QDialog.DialogCode.Accepted:
             return
         stype, name = dlg.selected_source()
+        self._create_and_configure_source(scene, stype, name)
+
+    def _create_and_configure_source(self, scene: SceneConfig, stype: SourceType, name: str) -> None:
         self._push_undo_state()
         cw, ch = float(self.project.video.canvas_width), float(self.project.video.canvas_height)
         if stype in (SourceType.SCREEN, SourceType.COLOR):
@@ -1032,8 +1352,16 @@ class MainWindow(QMainWindow):
         self._selected_source_id = src.id
         self._refresh_sources_list()
         if stype in (SourceType.IMAGE, SourceType.MEDIA, SourceType.TEXT, SourceType.COLOR, SourceType.WEBCAM, SourceType.TIMER, SourceType.TICKER, SourceType.SLIDESHOW):
-            SourcePropertiesDialog(src, self).exec()
+            res = SourcePropertiesDialog(src, self).exec()
+            if res != QDialog.DialogCode.Accepted:
+                if src in scene.sources:
+                    scene.sources.remove(src)
+                self.compositor.prune_unused_sources()
+                self._selected_source_id = ""
+                if self._undo_stack:
+                    self._undo_stack.pop()
             self._refresh_sources_list()
+            self._sync_canvas_scene()
 
     def _add_greenscreen_demo(self) -> None:
         scene = self._editable_scene()
@@ -1060,13 +1388,27 @@ class MainWindow(QMainWindow):
             return
         src = scene.sources[idx]
         cw, ch = float(self.project.video.canvas_width), float(self.project.video.canvas_height)
-        if action not in ("properties", "filters"):
+        if action not in ("properties", "filters", "rename"):
             self._push_undo_state()
 
         if action == "properties":
             SourcePropertiesDialog(src, self).exec()
         elif action == "filters":
             FiltersDialog(src, self).exec()
+        elif action == "rename":
+            new_name, ok = QInputDialog.getText(self, "Rename Layer", "Layer name:", text=src.name)
+            if ok and new_name.strip():
+                self._push_undo_state()
+                src.name = new_name.strip()
+        elif action.startswith("quick_filter:"):
+            ftype_str = action.split(":", 1)[1]
+            try:
+                ftype = FilterType(ftype_str)
+                flt = FilterConfig.create_default(ftype)
+                src.filters.append(flt)
+                self._set_status(f"✨ Added {flt.name} to {src.name}")
+            except Exception:
+                pass
         elif action == "fit_screen":
             aspect = src.width / max(1.0, src.height)
             if cw / ch > aspect:
@@ -1122,7 +1464,7 @@ class MainWindow(QMainWindow):
     def copy_last_clip_for_discord(self) -> None:
         target = self.outputs.last_recording_path
         if not target or not os.path.isfile(target):
-            clips = scan_clips(self.project.recording.output_dir or default_recordings_dir())
+            clips = scan_clips(self.project.recording.output_dir or default_recordings_dir(), generate_thumbs=False)
             target = clips[0].path if clips else ""
         if not target:
             self._set_status("No clips found yet — record or save a replay first!")
@@ -1131,12 +1473,29 @@ class MainWindow(QMainWindow):
 
     def toggle_recording(self) -> None:
         if self.outputs.is_recording:
-            path = self.outputs.stop_recording()
-            self._update_output_buttons()
-            self._play_chime()
-            self._set_status(f"Saved clip: {os.path.basename(path)}")
-            if self.project.recording.prompt_compress_on_finish and path and os.path.isfile(path):
-                self.open_compressor_dialog(path, title="Recording Complete — Compress for Discord or Keep Normal")
+            if not self.btn_record.isEnabled():
+                return
+            self.btn_record.setEnabled(False)
+            self.btn_record.setText("⏳ Finishing...")
+            self.btn_pause_rec.setEnabled(False)
+            self._set_status("Finalizing recording...")
+
+            def _done(path: str) -> None:
+                self.btn_record.setEnabled(True)
+                self.btn_pause_rec.setEnabled(True)
+                self._update_output_buttons()
+                self._play_chime()
+                self._set_status(f"Saved clip: {os.path.basename(path)}" if path else "Recording stopped")
+                if self.project.recording.prompt_compress_on_finish and path and os.path.isfile(path):
+                    self.open_compressor_dialog(path, title="Recording Complete — Compress for Discord or Keep Normal")
+
+            def _err(msg: str) -> None:
+                self.btn_record.setEnabled(True)
+                self.btn_pause_rec.setEnabled(True)
+                self._update_output_buttons()
+                self._set_status(f"Stop recording error: {msg}")
+
+            self._run_bg_task(self.outputs.stop_recording, _done, _err)
             return
 
         if not find_ffmpeg():
@@ -1159,11 +1518,25 @@ class MainWindow(QMainWindow):
 
     def toggle_streaming(self) -> None:
         if self.outputs.is_streaming:
-            archived = self.outputs.stop_streaming()
-            self._update_output_buttons()
-            self._set_status("Stream ended")
-            if archived and self.project.recording.prompt_compress_on_finish and os.path.isfile(archived):
-                self.open_compressor_dialog(archived, title="Stream Saved — Compress for Discord or Keep Normal")
+            if not self.btn_stream.isEnabled():
+                return
+            self.btn_stream.setEnabled(False)
+            self.btn_stream.setText("⏳ Ending...")
+            self._set_status("Ending live stream...")
+
+            def _done(archived: str) -> None:
+                self.btn_stream.setEnabled(True)
+                self._update_output_buttons()
+                self._set_status("Stream ended")
+                if archived and self.project.recording.prompt_compress_on_finish and os.path.isfile(archived):
+                    self.open_compressor_dialog(archived, title="Stream Saved — Compress for Discord or Keep Normal")
+
+            def _err(msg: str) -> None:
+                self.btn_stream.setEnabled(True)
+                self._update_output_buttons()
+                self._set_status(f"End stream error: {msg}")
+
+            self._run_bg_task(self.outputs.stop_streaming, _done, _err)
             return
 
         if not find_ffmpeg():
@@ -1186,15 +1559,34 @@ class MainWindow(QMainWindow):
             self._update_output_buttons()
             self._set_status(f"Instant Replay ON ({self.project.recording.replay_buffer_seconds}s rolling)")
             return
-        try:
-            out_dir = self._next_output_dir()
-            out_path = os.path.join(out_dir, datetime.now().strftime("replay_%Y-%m-%d_%H-%M-%S.mp4"))
-            saved = self.replay_buffer.save_replay(self.project.video, self.project.recording, self.project.audio, explicit_path=out_path)
+        if not self.btn_replay.isEnabled():
+            return
+        out_dir = self._next_output_dir()
+        out_path = os.path.join(out_dir, datetime.now().strftime("replay_%Y-%m-%d_%H-%M-%S.mp4"))
+        self.btn_replay.setEnabled(False)
+        self.btn_replay.setText("⏳ Saving...")
+        self._set_status("Saving Instant Replay in background...")
+
+        video_cfg = copy.deepcopy(self.project.video)
+        rec_cfg = copy.deepcopy(self.project.recording)
+        audio_cfg = copy.deepcopy(self.project.audio)
+
+        def _save_job() -> str:
+            return self.replay_buffer.save_replay(video_cfg, rec_cfg, audio_cfg, explicit_path=out_path)
+
+        def _done(saved: str) -> None:
+            self.btn_replay.setEnabled(True)
+            self._update_output_buttons()
             self.outputs.last_recording_path = saved
             self._play_chime()
             self._set_status(f"⏪ Replay saved: {os.path.basename(saved)} (check Clips tab or press Ctrl+F7 for Discord!)")
-        except Exception as exc:
-            self._set_status(str(exc))
+
+        def _err(msg: str) -> None:
+            self.btn_replay.setEnabled(True)
+            self._update_output_buttons()
+            self._set_status(msg)
+
+        self._run_bg_task(_save_job, _done, _err)
 
     def _stop_replay_buffer(self) -> None:
         self.replay_buffer.stop()
@@ -1207,43 +1599,48 @@ class MainWindow(QMainWindow):
             return
         out_dir = self._next_output_dir()
         fn = os.path.join(out_dir, datetime.now().strftime("snapshot_%Y-%m-%d_%H-%M-%S.png"))
-        cv2.imwrite(fn, prog)
+        # Fast zlib level-1 PNG (~5x faster than default) + Windows Unicode-safe write
+        ok, buf = cv2.imencode(".png", prog, [int(cv2.IMWRITE_PNG_COMPRESSION), 1])
+        if not ok:
+            return
+        Path(fn).write_bytes(buf.tobytes())
         self._play_chime()
         self._set_status(f"📸 Screenshot saved: {os.path.basename(fn)} (view in Screenshots tab)")
+
+    @staticmethod
+    def _set_btn_object_name(btn: QPushButton, name: str) -> None:
+        if btn.objectName() != name:
+            btn.setObjectName(name)
+            btn.style().unpolish(btn)
+            btn.style().polish(btn)
 
     def _update_output_buttons(self) -> None:
         if self.outputs.is_recording:
             self.btn_record.setText("⏹  Stop Rec")
-            self.btn_record.setObjectName("primaryRecordBtnActive")
+            self._set_btn_object_name(self.btn_record, "primaryRecordBtnActive")
             self.btn_pause_rec.setVisible(True)
             self.btn_pause_rec.setText("▶" if self.outputs.is_recording_paused else "⏸")
         else:
             self.btn_record.setText("⏺  Record")
-            self.btn_record.setObjectName("accentActionBtn")
+            self._set_btn_object_name(self.btn_record, "accentActionBtn")
             self.btn_pause_rec.setVisible(False)
-        self.btn_record.style().unpolish(self.btn_record)
-        self.btn_record.style().polish(self.btn_record)
 
         if self.outputs.is_streaming:
             cnt = self.outputs.active_stream_count
             self.btn_stream.setText(f"⏹  End Live ({cnt})" if cnt > 1 else "⏹  End Live")
-            self.btn_stream.setObjectName("primaryStreamBtnActive")
+            self._set_btn_object_name(self.btn_stream, "primaryStreamBtnActive")
         else:
             self.btn_stream.setText("📡  Go Live")
-            self.btn_stream.setObjectName("primaryStreamBtn")
-        self.btn_stream.style().unpolish(self.btn_stream)
-        self.btn_stream.style().polish(self.btn_stream)
+            self._set_btn_object_name(self.btn_stream, "primaryStreamBtn")
 
         if self.replay_buffer.is_active:
             self.btn_replay.setText(f"💾  Save Replay ({self.replay_buffer.buffered_seconds:.0f}s)")
-            self.btn_replay.setObjectName("replayBtnActive")
+            self._set_btn_object_name(self.btn_replay, "replayBtnActive")
             self.btn_stop_replay.setVisible(True)
         else:
             self.btn_replay.setText(f"⏪  Replay ({self.project.recording.replay_buffer_seconds}s)")
-            self.btn_replay.setObjectName("replayBtn")
+            self._set_btn_object_name(self.btn_replay, "replayBtn")
             self.btn_stop_replay.setVisible(False)
-        self.btn_replay.style().unpolish(self.btn_replay)
-        self.btn_replay.style().polish(self.btn_replay)
 
     def _open_settings(self, initial_tab: int = 0) -> None:
         dlg = SettingsDialog(self.project, self)
@@ -1252,6 +1649,8 @@ class MainWindow(QMainWindow):
         if dlg.exec() == QDialog.DialogCode.Accepted:
             self._bind_hotkeys()
             self.recording_page.sync_from_project()
+            self.hotkeys_page.sync_from_project()
+            self.settings_page.sync_from_project()
             self._refresh_all_ui()
             save_project(self.project)
 
@@ -1322,21 +1721,21 @@ class MainWindow(QMainWindow):
             super().keyPressEvent(event)
             return
         if self.pages.currentIndex() == 0 and self._selected_source_id:
+            scene = self._editable_scene()
+            src = next((s for s in scene.sources if s.id == self._selected_source_id), None) if scene else None
             key = event.key()
             if key in (Qt.Key.Key_Delete, Qt.Key.Key_Backspace):
-                self._handle_source_action("remove", self._selected_source_id)
+                if src is not None and not src.locked:
+                    self._handle_source_action("remove", self._selected_source_id)
                 return
             nudge = {Qt.Key.Key_Left: (-1, 0), Qt.Key.Key_Right: (1, 0), Qt.Key.Key_Up: (0, -1), Qt.Key.Key_Down: (0, 1)}.get(key)
-            if nudge:
-                scene = self._editable_scene()
-                src = next((s for s in scene.sources if s.id == self._selected_source_id), None) if scene else None
-                if src is not None and not src.locked:
-                    step = 10.0 if (event.modifiers() & Qt.KeyboardModifier.ShiftModifier) else 1.0
-                    src.x = round(src.x + nudge[0] * step, 1)
-                    src.y = round(src.y + nudge[1] * step, 1)
-                    self._on_canvas_source_transformed(src.id)
-                    self.preview_canvas.update()
-                    return
+            if nudge and src is not None and not src.locked:
+                step = 10.0 if (event.modifiers() & Qt.KeyboardModifier.ShiftModifier) else 1.0
+                src.x = round(src.x + nudge[0] * step, 1)
+                src.y = round(src.y + nudge[1] * step, 1)
+                self._on_canvas_source_transformed(src.id)
+                self.preview_canvas.update()
+                return
         super().keyPressEvent(event)
 
     # ------------------------------------------------------------------
@@ -1356,7 +1755,7 @@ class MainWindow(QMainWindow):
                 self.preview_canvas.update_frame(prog)
 
         if visible:
-            if page_idx == 3:
+            if page_idx == 3 and self.audio_voice_page.tabs.currentIndex() == 1:
                 self.audio_mixer_widget.refresh_meters()
             self.master_meter.set_reading(self.mixer.get_master_meter())
 
@@ -1393,10 +1792,11 @@ class MainWindow(QMainWindow):
             rec_mode = "replay"
             rec_txt = f"⏪ {sec}s"
             rec_css = "color: #a78bfa; font-size: 11px; font-weight: 800; background: transparent;"
-            replay_btn_txt = f"💾  Save Replay ({sec}s)"
-            if getattr(self, "_last_replay_btn_txt", None) != replay_btn_txt:
-                self._last_replay_btn_txt = replay_btn_txt
-                self.btn_replay.setText(replay_btn_txt)
+            if self.btn_replay.isEnabled():
+                replay_btn_txt = f"💾  Save Replay ({sec}s)"
+                if getattr(self, "_last_replay_btn_txt", None) != replay_btn_txt:
+                    self._last_replay_btn_txt = replay_btn_txt
+                    self.btn_replay.setText(replay_btn_txt)
         else:
             rec_mode = "ready"
             rec_txt = "● READY"
@@ -1412,22 +1812,22 @@ class MainWindow(QMainWindow):
         self._cpu_tick += 1
         if self._cpu_tick % 12 == 0:
             try:
-                cores = max(1, psutil.cpu_count() or 1)
-                self._last_cpu_pct = self._proc_monitor.cpu_percent(interval=None) / cores
+                self._last_cpu_pct = self._proc_monitor.cpu_percent(interval=None) / self._cpu_cores
             except Exception:
                 pass
             self.lbl_cpu.setText(f"CPU {self._last_cpu_pct:.1f}%")
-            v = self.project.video
-            urls = self.project.stream.active_urls()
-            rtmp_txt = f"{len(urls)} active RTMP target(s): {self.project.stream.service}"
-            self.stats_panel.update_stats(
-                self.compositor.actual_fps,
-                self.compositor.render_ms,
-                f"{v.canvas_width}x{v.canvas_height} @ {v.fps} FPS",
-                self.outputs.dropped_frames,
-                rtmp_txt,
-            )
             self.lbl_fps.setText(f"{self.compositor.actual_fps:.0f} FPS")
+            if visible and page_idx == 6:
+                v = self.project.video
+                urls = self.project.stream.active_urls()
+                rtmp_txt = f"{len(urls)} active RTMP target(s): {self.project.stream.service}"
+                self.stats_panel.update_stats(
+                    self.compositor.actual_fps,
+                    self.compositor.render_ms,
+                    f"{v.canvas_width}x{v.canvas_height} @ {v.fps} FPS",
+                    self.outputs.dropped_frames,
+                    rtmp_txt,
+                )
 
     def closeEvent(self, event) -> None:
         self._ui_timer.stop()
@@ -1437,6 +1837,13 @@ class MainWindow(QMainWindow):
             pass
         if self._tray is not None:
             self._tray.hide()
+        for w in list(self._bg_workers):
+            try:
+                if w.isRunning():
+                    w.wait(5000)
+            except RuntimeError:
+                pass
+        self._bg_workers.clear()
         for page_name in ("clips_page", "settings_page", "screenshots_page"):
             page = getattr(self, page_name, None)
             if page is not None and hasattr(page, "shutdown"):

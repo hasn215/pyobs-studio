@@ -10,7 +10,7 @@ import sys
 from collections import deque
 from typing import Deque, Dict, List, Optional
 
-from PyQt6.QtCore import Qt, QThread, pyqtSignal
+from PyQt6.QtCore import QRectF, Qt, QThread, QTimer, pyqtSignal
 from PyQt6.QtGui import QColor, QPainter, QPainterPath, QPen
 from PyQt6.QtWidgets import (
     QApplication,
@@ -109,8 +109,10 @@ class VoiceChangerPanel(QWidget):
             btn.setObjectName("voiceCard")
             btn.setMinimumHeight(38)
             btn.setCheckable(True)
-            btn.setToolTip(desc)
+            btn.setToolTip(f"{desc}  (Right-click for preview & quick options)")
             btn.clicked.connect(lambda checked, p=pid: self._select_preset(p))
+            btn.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+            btn.customContextMenuRequested.connect(lambda pos, b=btn, p=pid, lbl=label: self._voice_card_menu(b, pos, p, lbl))
             self._btn_group.addButton(btn)
             self._buttons[pid] = btn
             grid.addWidget(btn, idx // 2, idx % 2)
@@ -148,6 +150,24 @@ class VoiceChangerPanel(QWidget):
         root.addWidget(tune_box)
 
         self.sync_from_config(config)
+
+    def _voice_card_menu(self, btn: QPushButton, pos, preset_id: str, label: str) -> None:
+        menu = QMenu(self)
+        act_use = menu.addAction(f"🎙  Use {label}")
+        act_test = menu.addAction(f"▶  Preview {label}")
+        menu.addSeparator()
+        act_reset = menu.addAction("↺  Reset Pitch Trim && Mix")
+        act_off = menu.addAction("🔇  Turn Voice FX Off")
+        chosen = menu.exec(btn.mapToGlobal(pos))
+        if chosen == act_use:
+            self._select_preset(preset_id)
+        elif chosen == act_test:
+            self.mixer.preview_voice_preset(preset_id)
+        elif chosen == act_reset:
+            self.pitch_slider.setValue(0)
+            self.mix_slider.setValue(100)
+        elif chosen == act_off:
+            self._on_power_toggled(False)
 
     def sync_from_config(self, config: VoiceChangerConfig) -> None:
         self.config = config
@@ -226,7 +246,7 @@ class SoundboardPanel(QWidget):
         root.setContentsMargins(8, 8, 8, 8)
         root.setSpacing(8)
 
-        hint = QLabel("Click a pad to fire live SFX  •  Right-click any pad to load custom MP3/WAV")
+        hint = QLabel("Click a pad to fire live SFX  •  Right-click any pad to load custom MP3/WAV, rename, or color")
         hint.setWordWrap(True)
         hint.setStyleSheet("color: #8896b3; font-size: 11px;")
         root.addWidget(hint)
@@ -254,6 +274,8 @@ class SoundboardPanel(QWidget):
 
     def rebuild(self, pads: List[SoundPadConfig]) -> None:
         self.pads = pads
+        for r in range(self._grid.rowCount()):
+            self._grid.setRowStretch(r, 0)
         while self._grid.count() > 0:
             item = self._grid.takeAt(0)
             w = item.widget()
@@ -292,14 +314,21 @@ class SoundboardPanel(QWidget):
 
     def _pad_menu(self, btn: QPushButton, pos, pad: SoundPadConfig) -> None:
         menu = QMenu(self)
-        act_file = menu.addAction("Bind Custom MP3/WAV File...")
-        act_rename = menu.addAction("Rename Pad...")
-        act_color = menu.addAction("Change Accent Color...")
+        act_play = menu.addAction("▶  Play Sound")
+        act_stop = menu.addAction("⏹  Stop All SFX")
         menu.addSeparator()
-        act_del = menu.addAction("Remove Pad")
+        act_file = menu.addAction("🎵  Bind Custom MP3/WAV File...")
+        act_rename = menu.addAction("✎  Rename Pad...")
+        act_color = menu.addAction("🎨  Change Accent Color...")
+        menu.addSeparator()
+        act_del = menu.addAction("🗑  Remove Pad")
         chosen = menu.exec(btn.mapToGlobal(pos))
 
-        if chosen == act_file:
+        if chosen == act_play:
+            self._fire(pad)
+        elif chosen == act_stop:
+            self.mixer.soundboard.stop_all()
+        elif chosen == act_file:
             fn, _ = QFileDialog.getOpenFileName(
                 self, "Select Audio Clip", "", "Audio Files (*.wav *.mp3 *.ogg *.flac *.m4a)"
             )
@@ -353,7 +382,7 @@ class SparklineWidget(QWidget):
         p.setPen(QColor("#9aa8c7"))
         p.drawText(8, 16, f"{self.title}:")
         p.setPen(self.color)
-        p.drawText(w - 72, 16, f"{cur:.1f}{self.unit}")
+        p.drawText(QRectF(8, 2, max(10, w - 16), 16), Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter, f"{cur:.1f}{self.unit}")
 
         vals = list(self._data)
         if len(vals) >= 2:
@@ -407,11 +436,12 @@ class LiveStatsRemotePanel(QWidget):
         url_row = QHBoxLayout()
         self.remote_url_edit = QLineEdit("Stopped — click above to open on your phone")
         self.remote_url_edit.setReadOnly(True)
-        copy_btn = QPushButton("Copy")
-        copy_btn.setFixedWidth(54)
-        copy_btn.clicked.connect(lambda: QApplication.clipboard().setText(self.remote_url_edit.text()))
+        self.copy_remote_btn = QPushButton("Copy")
+        self.copy_remote_btn.setFixedWidth(54)
+        self.copy_remote_btn.setEnabled(False)
+        self.copy_remote_btn.clicked.connect(lambda: QApplication.clipboard().setText(self.remote_url_edit.text()))
         url_row.addWidget(self.remote_url_edit, 1)
-        url_row.addWidget(copy_btn)
+        url_row.addWidget(self.copy_remote_btn)
         rem_lay.addLayout(url_row)
         root.addWidget(rem_box)
 
@@ -441,6 +471,7 @@ class LiveStatsRemotePanel(QWidget):
         self.remote_toggle.setText("📱 Stop Wi-Fi Remote Deck" if running else "📱 Start Wi-Fi Remote Deck")
         self.remote_toggle.blockSignals(False)
         self.remote_url_edit.setText(url if running else "Stopped — click above to open on your phone")
+        self.copy_remote_btn.setEnabled(bool(running and url))
 
 
 # ---------------------------------------------------------------------------
@@ -562,6 +593,21 @@ class _CompressWorker(QThread):
             self.failed.emit(str(exc))
 
 
+class _ProbeWorker(QThread):
+    probed = pyqtSignal(str, object)
+
+    def __init__(self, path: str):
+        super().__init__()
+        self.path = path
+
+    def run(self) -> None:
+        try:
+            info = probe_video_info(self.path)
+            self.probed.emit(self.path, info)
+        except Exception:
+            self.probed.emit(self.path, None)
+
+
 class VideoCompressorDialog(QDialog):
     """Post-recording/post-stream modal to Keep Normal or Compress for Discord / Custom Size."""
 
@@ -577,6 +623,7 @@ class VideoCompressorDialog(QDialog):
         self.setMinimumWidth(560)
         self._project = project
         self._worker: Optional[_CompressWorker] = None
+        self._probe_worker: Optional[_ProbeWorker] = None
         self._last_result: Optional[CompressionResult] = None
 
         root = QVBoxLayout(self)
@@ -586,10 +633,10 @@ class VideoCompressorDialog(QDialog):
         file_row = QHBoxLayout()
         self.path_edit = QLineEdit(video_path)
         self.path_edit.setPlaceholderText("Choose a recorded video file to compress...")
-        browse = QPushButton("Browse...")
-        browse.clicked.connect(self._browse)
+        self.browse_btn = QPushButton("Browse...")
+        self.browse_btn.clicked.connect(self._browse)
         file_row.addWidget(self.path_edit, 1)
-        file_row.addWidget(browse)
+        file_row.addWidget(self.browse_btn)
         root.addLayout(file_row)
 
         self.info_lbl = QLabel("")
@@ -599,8 +646,8 @@ class VideoCompressorDialog(QDialog):
         root.addWidget(self.info_lbl)
 
         # Preset choices
-        box = QGroupBox("Choose Output Option")
-        b_lay = QVBoxLayout(box)
+        self._preset_box = QGroupBox("Choose Output Option")
+        b_lay = QVBoxLayout(self._preset_box)
         self._radios: Dict[str, QRadioButton] = {}
         self._radio_group = QButtonGroup(self)
 
@@ -623,7 +670,7 @@ class VideoCompressorDialog(QDialog):
         custom_row.addWidget(self.custom_mb_spin)
         custom_row.addStretch(1)
         b_lay.addLayout(custom_row)
-        root.addWidget(box)
+        root.addWidget(self._preset_box)
 
         opt_row = QHBoxLayout()
         self.replace_cb = QCheckBox("Replace original file after compression")
@@ -672,8 +719,19 @@ class VideoCompressorDialog(QDialog):
         btn_row.addWidget(self.btn_compress)
         root.addLayout(btn_row)
 
-        self.path_edit.textChanged.connect(self._refresh_info)
+        self._probe_timer = QTimer(self)
+        self._probe_timer.setSingleShot(True)
+        self._probe_timer.timeout.connect(self._run_probe_async)
+        self.path_edit.textChanged.connect(lambda _t: self._probe_timer.start(160))
         self._refresh_info()
+
+    def _set_inputs_enabled(self, enabled: bool) -> None:
+        self.path_edit.setEnabled(enabled)
+        self.browse_btn.setEnabled(enabled)
+        self._preset_box.setEnabled(enabled)
+        self.replace_cb.setEnabled(enabled)
+        self.btn_compress.setEnabled(enabled)
+        self.btn_keep.setEnabled(enabled)
 
     def _copy_path(self) -> None:
         p = self._last_result.output_path if self._last_result else self.path_edit.text().strip()
@@ -689,17 +747,34 @@ class VideoCompressorDialog(QDialog):
             self.path_edit.setText(fn)
 
     def _refresh_info(self) -> None:
+        self._probe_timer.stop()
+        self._run_probe_async()
+
+    def _run_probe_async(self) -> None:
         p = self.path_edit.text().strip()
-        if p and os.path.isfile(p):
-            info = probe_video_info(p)
-            self.info_lbl.setText(
-                f"File: {os.path.basename(p)}   •   Size: {info.size_mb:.2f} MB   •   "
-                f"Duration: {info.duration_sec:.1f}s   •   {info.width}x{info.height}"
-            )
-            self.btn_compress.setEnabled(True)
-        else:
+        if not p or not os.path.isfile(p):
             self.info_lbl.setText("No video file selected yet.")
             self.btn_compress.setEnabled(False)
+            return
+        self.info_lbl.setText(f"Inspecting {os.path.basename(p)}...")
+        self.btn_compress.setEnabled(True)
+        pw = _ProbeWorker(p)
+        self._probe_worker = pw
+
+        def _on_probed(path_str: str, info) -> None:
+            if path_str != self.path_edit.text().strip():
+                return
+            if info is not None:
+                self.info_lbl.setText(
+                    f"File: {os.path.basename(path_str)}   •   Size: {info.size_mb:.2f} MB   •   "
+                    f"Duration: {info.duration_sec:.1f}s   •   {info.width}x{info.height}"
+                )
+            else:
+                self.info_lbl.setText(f"File: {os.path.basename(path_str)}")
+
+        pw.probed.connect(_on_probed)
+        pw.finished.connect(pw.deleteLater)
+        pw.start()
 
     def _selected_preset(self) -> tuple[str, Optional[float]]:
         if self.rb_custom.isChecked():
@@ -715,8 +790,7 @@ class VideoCompressorDialog(QDialog):
             QMessageBox.warning(self, "No File", "Please choose a valid video file first.")
             return
         preset_id, custom_mb = self._selected_preset()
-        self.btn_compress.setEnabled(False)
-        self.btn_keep.setEnabled(False)
+        self._set_inputs_enabled(False)
         self.progress.setVisible(True)
         self.progress.setValue(0)
         self.status_lbl.setText("Starting compression...")
@@ -728,10 +802,22 @@ class VideoCompressorDialog(QDialog):
         self._worker.start()
 
     def done(self, r: int) -> None:
+        self._probe_timer.stop()
         w = self._worker
-        if w is not None and w.isRunning():
-            w.cancel_event.set()
-            w.wait(5000)
+        if w is not None:
+            try:
+                if w.isRunning():
+                    w.cancel_event.set()
+                    w.wait(5000)
+            except RuntimeError:
+                pass
+        pw = self._probe_worker
+        if pw is not None:
+            try:
+                if pw.isRunning():
+                    pw.wait(2000)
+            except RuntimeError:
+                pass
         super().done(r)
 
     def _on_progress(self, pct: float, msg: str) -> None:
@@ -741,27 +827,26 @@ class VideoCompressorDialog(QDialog):
     def _on_finished(self, res: CompressionResult) -> None:
         self._last_result = res
         final_path = res.output_path
+        replace_err = ""
         if self.replace_cb.isChecked() and os.path.isfile(res.output_path):
             try:
                 shutil.move(res.output_path, res.input_path)
                 final_path = res.input_path
                 res.output_path = final_path
             except Exception as exc:
-                self.status_lbl.setText(f"Could not replace original: {exc}")
+                replace_err = f"\n(Could not replace original: {exc})"
         orig_mb = res.original_bytes / (1024 * 1024)
         new_mb = res.compressed_bytes / (1024 * 1024)
         self.progress.setValue(100)
         self.status_lbl.setText(
-            f"Done! {orig_mb:.2f} MB → {new_mb:.2f} MB ({res.saved_pct:.0f}% smaller)\nSaved: {final_path}"
+            f"Done! {orig_mb:.2f} MB → {new_mb:.2f} MB ({res.saved_pct:.0f}% smaller)\nSaved: {final_path}{replace_err}"
         )
-        self.btn_compress.setEnabled(True)
-        self.btn_keep.setEnabled(True)
+        self._set_inputs_enabled(True)
         self.btn_keep.setText("Done (Close)")
 
     def _on_failed(self, err: str) -> None:
         self.status_lbl.setText(f"Error: {err}")
-        self.btn_compress.setEnabled(True)
-        self.btn_keep.setEnabled(True)
+        self._set_inputs_enabled(True)
 
     def _open_folder(self) -> None:
         p = self._last_result.output_path if self._last_result else self.path_edit.text().strip()

@@ -89,6 +89,7 @@ class SettingsCard(QFrame):
         left.addWidget(lbl)
         if subtitle:
             sub = QLabel(subtitle)
+            sub.setWordWrap(True)
             sub.setStyleSheet("font-size: 11px; color: #838ea8; background: transparent;")
             left.addWidget(sub)
 
@@ -130,6 +131,16 @@ class DualRangeSlider(QWidget):
         self._start = 0.0
         self._end = self._duration
         self._playhead = 0.0
+        self.update()
+
+    def set_range(self, start_sec: float, end_sec: float) -> None:
+        min_gap = min(0.5, self._duration * 0.05)
+        s = max(0.0, min(self._duration - min_gap, float(start_sec)))
+        e = max(s + min_gap, min(self._duration, float(end_sec)))
+        self._start = s
+        self._end = e
+        self._playhead = max(self._start, min(self._end, self._playhead))
+        self.range_changed.emit(self._start, self._end)
         self.update()
 
     def set_playhead(self, sec: float) -> None:
@@ -185,9 +196,11 @@ class DualRangeSlider(QWidget):
         x = event.position().x()
         x1 = self._sec_to_x(self._start)
         x2 = self._sec_to_x(self._end)
-        if abs(x - x1) <= 14:
+        d1 = abs(x - x1)
+        d2 = abs(x - x2)
+        if d1 <= 14 and (d1 <= d2 or d2 > 14):
             self._dragging = "start"
-        elif abs(x - x2) <= 14:
+        elif d2 <= 14:
             self._dragging = "end"
         else:
             self._dragging = "playhead"

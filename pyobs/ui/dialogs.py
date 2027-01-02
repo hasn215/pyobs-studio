@@ -460,7 +460,7 @@ class SourcePropertiesDialog(QDialog):
             clk_cb.toggled.connect(lambda v: self._set_setting("show_clock", v))
             form.addRow("", clk_cb)
 
-    def _cancel_and_revert(self) -> None:
+    def _restore_snapshot(self) -> None:
         restored = SourceConfig.from_dict(self._snapshot)
         self.source.name = restored.name
         self.source.x = restored.x
@@ -470,7 +470,13 @@ class SourcePropertiesDialog(QDialog):
         self.source.rotation = restored.rotation
         self.source.opacity = restored.opacity
         self.source.settings = restored.settings
+
+    def _cancel_and_revert(self) -> None:
         self.reject()
+
+    def reject(self) -> None:
+        self._restore_snapshot()
+        super().reject()
 
 
 class FiltersDialog(QDialog):
@@ -945,7 +951,17 @@ class SettingsDialog(QDialog):
             self.rec_format.setCurrentIndex(fi)
 
         self.rec_codec = QComboBox()
-        for c in ("libx264", "libx265", "h264_nvenc", "h264_vaapi"):
+        for c in (
+            "libx264",
+            "libx265",
+            "h264_nvenc",
+            "hevc_nvenc",
+            "h264_videotoolbox",
+            "hevc_videotoolbox",
+            "h264_qsv",
+            "h264_amf",
+            "h264_vaapi",
+        ):
             self.rec_codec.addItem(c)
         self.rec_codec.setCurrentText(rec.video_codec)
 
@@ -973,9 +989,9 @@ class SettingsDialog(QDialog):
             self.rec_abr.setCurrentIndex(ai)
 
         self.rec_replay = QSpinBox()
-        self.rec_replay.setRange(5, 120)
+        self.rec_replay.setRange(5, 300)
         self.rec_replay.setSuffix(" seconds")
-        self.rec_replay.setValue(rec.replay_buffer_seconds)
+        self.rec_replay.setValue(max(5, min(300, int(rec.replay_buffer_seconds))))
 
         self.rec_prompt_compress = QCheckBox("After recording/stream ends, ask to Compress for Discord or Keep Normal")
         self.rec_prompt_compress.setChecked(rec.prompt_compress_on_finish)
@@ -1006,21 +1022,30 @@ class SettingsDialog(QDialog):
         if qi >= 0:
             self.quality_combo.setCurrentIndex(qi)
 
-        res_list = [(2560, 1440), (1920, 1080), (1280, 720), (1080, 1920), (720, 1280), (854, 480)]
+        res_list = [
+            (3840, 2160),
+            (2560, 1440),
+            (1920, 1080),
+            (1280, 720),
+            (1080, 1920),
+            (720, 1280),
+            (854, 480),
+        ]
         self.canvas_res = QComboBox()
         self.output_res = QComboBox()
         for w, h in res_list:
-            self.canvas_res.addItem(f"{w}x{h}", (w, h))
-            self.output_res.addItem(f"{w}x{h}", (w, h))
-        ci = self.canvas_res.findData((v.canvas_width, v.canvas_height))
+            key = f"{w}x{h}"
+            self.canvas_res.addItem(key, key)
+            self.output_res.addItem(key, key)
+        ci = self.canvas_res.findData(f"{v.canvas_width}x{v.canvas_height}")
         if ci >= 0:
             self.canvas_res.setCurrentIndex(ci)
-        oi = self.output_res.findData((v.output_width, v.output_height))
+        oi = self.output_res.findData(f"{v.output_width}x{v.output_height}")
         if oi >= 0:
             self.output_res.setCurrentIndex(oi)
 
         self.fps_combo = QComboBox()
-        for fps in (24, 30, 48, 60):
+        for fps in (24, 30, 48, 60, 120, 144, 240):
             self.fps_combo.addItem(f"{fps} FPS", fps)
         fi = self.fps_combo.findData(v.fps)
         if fi >= 0:
@@ -1030,7 +1055,7 @@ class SettingsDialog(QDialog):
             preset = QUALITY_MODE_PRESETS.get(str(self.quality_combo.currentData()))
             if not preset:
                 return
-            ci2 = self.canvas_res.findData((preset["canvas_width"], preset["canvas_height"]))
+            ci2 = self.canvas_res.findData(f"{preset['canvas_width']}x{preset['canvas_height']}")
             if ci2 >= 0:
                 self.canvas_res.setCurrentIndex(ci2)
                 self.output_res.setCurrentIndex(ci2)
@@ -1088,12 +1113,14 @@ class SettingsDialog(QDialog):
         self.hk_trans = QKeySequenceEdit(QKeySequence(hk.trigger_transition))
         self.hk_mute = QKeySequenceEdit(QKeySequence(hk.mute_all))
         self.hk_replay = QKeySequenceEdit(QKeySequence(hk.save_replay))
+        self.hk_discord = QKeySequenceEdit(QKeySequence(hk.copy_for_discord))
         self.hk_snap = QKeySequenceEdit(QKeySequence(hk.take_snapshot))
         self.hk_voice = QKeySequenceEdit(QKeySequence(hk.toggle_voice_changer))
 
         form.addRow("Start / Stop Recording:", self.hk_rec)
         form.addRow("Start / Stop Streaming:", self.hk_stream)
         form.addRow("Save Instant Replay:", self.hk_replay)
+        form.addRow("Copy Last Clip for Discord:", self.hk_discord)
         form.addRow("Take Snapshot (PNG):", self.hk_snap)
         form.addRow("Toggle Voice Changer:", self.hk_voice)
         form.addRow("Toggle Studio Mode:", self.hk_studio)
@@ -1121,6 +1148,7 @@ class SettingsDialog(QDialog):
         rec.output_dir = self.rec_dir.text().strip()
         rec.container = str(self.rec_format.currentData())
         rec.video_codec = self.rec_codec.currentText()
+        rec.use_hevc = ("265" in rec.video_codec.lower()) or ("hevc" in rec.video_codec.lower())
         rec.preset = self.rec_preset.currentText()
         rec.crf = self.rec_crf.value()
         rec.video_bitrate_kbps = self.rec_vbr.value()
@@ -1131,8 +1159,10 @@ class SettingsDialog(QDialog):
 
         v = self.project.video
         v.quality_mode = str(self.quality_combo.currentData())
-        v.canvas_width, v.canvas_height = self.canvas_res.currentData()
-        v.output_width, v.output_height = self.output_res.currentData()
+        cw_s, ch_s = str(self.canvas_res.currentData()).split("x", 1)
+        v.canvas_width, v.canvas_height = int(cw_s), int(ch_s)
+        ow_s, oh_s = str(self.output_res.currentData()).split("x", 1)
+        v.output_width, v.output_height = int(ow_s), int(oh_s)
         v.fps = int(self.fps_combo.currentData())
 
         a = self.project.audio
@@ -1147,6 +1177,7 @@ class SettingsDialog(QDialog):
         hk.trigger_transition = self.hk_trans.keySequence().toString()
         hk.mute_all = self.hk_mute.keySequence().toString()
         hk.save_replay = self.hk_replay.keySequence().toString()
+        hk.copy_for_discord = self.hk_discord.keySequence().toString()
         hk.take_snapshot = self.hk_snap.keySequence().toString()
         hk.toggle_voice_changer = self.hk_voice.keySequence().toString()
 

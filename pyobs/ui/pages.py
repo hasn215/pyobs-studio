@@ -131,6 +131,7 @@ class RecordingQualityPage(QWidget):
         else:
             self.monitor_combo.addItem("Primary Monitor (Monitor 1)", 1)
             self.monitor_combo.addItem("All Monitors", 0)
+        self.monitor_combo.currentIndexChanged.connect(self._on_monitor_changed)
         disp_card.add_row("Monitor to record", self.monitor_combo)
 
         self.stretch_toggle = ToggleSwitch(project.recording.stretch_to_fill)
@@ -140,9 +141,7 @@ class RecordingQualityPage(QWidget):
         disp_card.add_row("Stretch to fill", self.stretch_toggle, "Fill widescreen frame cleanly with stretched game resolutions")
 
         self.mouse_toggle = ToggleSwitch(project.recording.show_mouse)
-        self.mouse_toggle.toggled.connect(
-            lambda v: (setattr(self.project.recording, "show_mouse", v), self.settings_changed.emit())
-        )
+        self.mouse_toggle.toggled.connect(self._on_mouse_toggled)
         disp_card.add_row("Show the mouse", self.mouse_toggle)
         lay.addWidget(disp_card)
 
@@ -199,6 +198,29 @@ class RecordingQualityPage(QWidget):
         lay.addStretch(1)
         self.sync_from_project()
 
+    def _iter_screen_sources(self):
+        from pyobs.models import SourceType
+
+        for sc in self.project.scenes:
+            for src in sc.sources:
+                if src.source_type == SourceType.SCREEN.value:
+                    yield src
+
+    def _on_monitor_changed(self) -> None:
+        mon_idx = self.monitor_combo.currentData()
+        if mon_idx is None:
+            return
+        mon_int = int(mon_idx)
+        for src in self._iter_screen_sources():
+            src.settings["monitor_index"] = mon_int
+        self.settings_changed.emit()
+
+    def _on_mouse_toggled(self, visible: bool) -> None:
+        self.project.recording.show_mouse = bool(visible)
+        for src in self._iter_screen_sources():
+            src.settings["capture_cursor"] = bool(visible)
+        self.settings_changed.emit()
+
     def sync_from_project(self) -> None:
         rec = self.project.recording
         v = self.project.video
@@ -210,7 +232,25 @@ class RecordingQualityPage(QWidget):
 
         si = self.rep_storage.findData(rec.replay_storage)
         if si >= 0:
+            self.rep_storage.blockSignals(True)
             self.rep_storage.setCurrentIndex(si)
+            self.rep_storage.blockSignals(False)
+
+        first_screen = next(self._iter_screen_sources(), None)
+        if first_screen is not None:
+            mi = self.monitor_combo.findData(int(first_screen.settings.get("monitor_index", 1)))
+            if mi >= 0:
+                self.monitor_combo.blockSignals(True)
+                self.monitor_combo.setCurrentIndex(mi)
+                self.monitor_combo.blockSignals(False)
+
+        self.stretch_toggle.blockSignals(True)
+        self.stretch_toggle.setChecked(rec.stretch_to_fill)
+        self.stretch_toggle.blockSignals(False)
+
+        self.mouse_toggle.blockSignals(True)
+        self.mouse_toggle.setChecked(rec.show_mouse)
+        self.mouse_toggle.blockSignals(False)
 
         qi = self.qmode_combo.findData(v.quality_mode)
         if qi >= 0:
@@ -283,7 +323,18 @@ class RecordingQualityPage(QWidget):
 
     def _on_hevc_toggled(self, checked: bool) -> None:
         self.project.recording.use_hevc = checked
-        self.project.recording.video_codec = "libx265" if checked else "libx264"
+        cur = self.project.recording.video_codec or "libx264"
+        hw_to_hevc = {
+            "h264_nvenc": "hevc_nvenc",
+            "h264_videotoolbox": "hevc_videotoolbox",
+            "h264_qsv": "hevc_qsv",
+            "h264_amf": "hevc_amf",
+        }
+        hw_to_h264 = {v: k for k, v in hw_to_hevc.items()}
+        if checked:
+            self.project.recording.video_codec = hw_to_hevc.get(cur, "libx265")
+        else:
+            self.project.recording.video_codec = hw_to_h264.get(cur, "libx264")
         self.settings_changed.emit()
 
 
@@ -390,6 +441,12 @@ class HotkeysPage(QWidget):
         lay.addWidget(reset_btn)
         lay.addStretch(1)
 
+    def sync_from_project(self) -> None:
+        for attr, edit in self._edits.items():
+            edit.blockSignals(True)
+            edit.setKeySequence(QKeySequence(getattr(self.project.hotkeys, attr, "")))
+            edit.blockSignals(False)
+
     def _reset_defaults(self) -> None:
         from pyobs.models import HotkeySettings
 
@@ -397,7 +454,9 @@ class HotkeysPage(QWidget):
         for attr, edit in self._edits.items():
             val = getattr(fresh, attr)
             setattr(self.project.hotkeys, attr, val)
+            edit.blockSignals(True)
             edit.setKeySequence(QKeySequence(val))
+            edit.blockSignals(False)
         self.hotkeys_changed.emit()
 
 
@@ -518,10 +577,11 @@ class AppSettingsPage(QWidget):
         url_lay.setContentsMargins(0, 0, 0, 0)
         self.remote_url = QLineEdit("Remote server is off")
         self.remote_url.setReadOnly(True)
-        cp_btn = QPushButton("Copy URL")
-        cp_btn.clicked.connect(lambda: QApplication.clipboard().setText(self.remote_url.text()))
+        self.remote_copy_btn = QPushButton("Copy URL")
+        self.remote_copy_btn.setEnabled(False)
+        self.remote_copy_btn.clicked.connect(lambda: QApplication.clipboard().setText(self.remote_url.text()))
         url_lay.addWidget(self.remote_url, 1)
-        url_lay.addWidget(cp_btn)
+        url_lay.addWidget(self.remote_copy_btn)
         app_card.add_widget_block(url_wrap)
         lay.addWidget(app_card)
 
@@ -540,11 +600,32 @@ class AppSettingsPage(QWidget):
 
         lay.addStretch(1)
 
+    def sync_from_project(self) -> None:
+        rec = self.project.recording
+        st = self.project.stream
+        self.dir_btn.setText(rec.output_dir or "Choose folder...")
+        self.prompt_cmp_toggle.blockSignals(True)
+        self.prompt_cmp_toggle.setChecked(rec.prompt_compress_on_finish)
+        self.prompt_cmp_toggle.blockSignals(False)
+
+        self.svc_combo.blockSignals(True)
+        self.svc_combo.setCurrentText(st.service)
+        self.svc_combo.blockSignals(False)
+
+        self.key_edit.blockSignals(True)
+        self.key_edit.setText(st.stream_key)
+        self.key_edit.blockSignals(False)
+
+        self.arch_toggle.blockSignals(True)
+        self.arch_toggle.setChecked(st.auto_archive_stream)
+        self.arch_toggle.blockSignals(False)
+
     def set_remote_state(self, running: bool, url: str) -> None:
         self.remote_toggle.blockSignals(True)
         self.remote_toggle.setChecked(running)
         self.remote_toggle.blockSignals(False)
         self.remote_url.setText(url if running else "Remote server is off")
+        self.remote_copy_btn.setEnabled(bool(running and url))
         self.stats_panel.set_remote_state(running, url)
 
     def _pick_folder(self) -> None:
@@ -555,8 +636,14 @@ class AppSettingsPage(QWidget):
             self.settings_changed.emit()
 
     def _on_autostart(self, enabled: bool) -> None:
-        self.project.recording.start_with_windows = enabled
-        _ok, msg = set_start_with_windows(enabled)
+        ok, msg = set_start_with_windows(enabled)
+        if ok:
+            self.project.recording.start_with_windows = enabled
+        else:
+            self.project.recording.start_with_windows = not enabled
+            self.autostart_toggle.blockSignals(True)
+            self.autostart_toggle.setChecked(not enabled)
+            self.autostart_toggle.blockSignals(False)
         self.status_message.emit(msg)
 
     def _on_service_changed(self, svc: str) -> None:
@@ -568,13 +655,34 @@ class AppSettingsPage(QWidget):
         ans = QMessageBox.question(
             self,
             "Boost Performance",
-            "Raise Studio One's priority and close competing apps (browsers' GPU helpers, etc.)?\n"
+            "Raise Studio One's priority and close competing apps (OBS, Medal, Overwolf)?\n"
             "Choose No to only raise priority.",
         )
         close_apps = ans == QMessageBox.StandardButton.Yes
-        msg = optimize_performance(set_high_priority=True, close_competing=close_apps)
-        self.opt_btn.setText("Optimized ✓")
-        self.status_message.emit(msg)
+        from PyQt6.QtCore import QThread, pyqtSignal
+
+        class _OptWorker(QThread):
+            done = pyqtSignal(str)
+
+            def run(self_inner) -> None:
+                try:
+                    self_inner.done.emit(optimize_performance(set_high_priority=True, close_competing=close_apps))
+                except Exception as exc:
+                    self_inner.done.emit(f"Optimize error: {exc}")
+
+        self.opt_btn.setEnabled(False)
+        self.opt_btn.setText("Optimizing...")
+        worker = _OptWorker(self)
+        self._opt_worker = worker
+
+        def _done(msg: str) -> None:
+            self.opt_btn.setEnabled(True)
+            self.opt_btn.setText("Optimized ✓")
+            self.status_message.emit(msg)
+
+        worker.done.connect(_done)
+        worker.finished.connect(worker.deleteLater)
+        worker.start()
 
     def _check_updates(self) -> None:
         from PyQt6.QtCore import QThread, pyqtSignal
@@ -604,12 +712,13 @@ class AppSettingsPage(QWidget):
         worker.start()
 
     def shutdown(self) -> None:
-        w = getattr(self, "_upd_worker", None)
-        try:
-            if w is not None and w.isRunning():
-                w.wait(3000)
-        except RuntimeError:
-            pass
+        for attr in ("_upd_worker", "_opt_worker"):
+            w = getattr(self, attr, None)
+            try:
+                if w is not None and w.isRunning():
+                    w.wait(3000)
+            except RuntimeError:
+                pass
 
     def _show_update_result(self, has_upd, latest, url) -> None:
         if has_upd:

@@ -22,10 +22,12 @@ class BroadcastCanvasWidget(QWidget):
     source_selected = pyqtSignal(str)           # source_id (or "" for none)
     source_transformed = pyqtSignal(str)        # source_id
     action_requested = pyqtSignal(str, str)     # (action_name, source_id)
+    canvas_action_requested = pyqtSignal(str)   # action_name on empty canvas
 
     def __init__(self, interactive: bool = True, parent: Optional[QWidget] = None):
         super().__init__(parent)
         self.interactive = interactive
+        self.show_grid: bool = False
         self._last_src_frame: Optional[np.ndarray] = None
         self._last_disp_size: Tuple[int, int] = (0, 0)
         self._frame_buf: Optional[np.ndarray] = None
@@ -34,6 +36,10 @@ class BroadcastCanvasWidget(QWidget):
         self._canvas_h: int = 720
         self._scene: Optional[SceneConfig] = None
         self._selected_source_id: str = ""
+
+        # Cached paint resources
+        self._label_font = QFont("DejaVu Sans", 8)
+        self._label_font.setBold(True)
 
         # Drag / resize interaction state
         self._drag_mode: Optional[str] = None  # "move" or handle key ("tl","t","tr","r","br","b","bl","l")
@@ -45,6 +51,10 @@ class BroadcastCanvasWidget(QWidget):
         self.setMinimumSize(320, 180)
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
         self.setMouseTracking(True)
+
+    def hideEvent(self, event) -> None:
+        self._last_src_frame = None
+        super().hideEvent(event)
 
     def set_scene(self, scene: Optional[SceneConfig], canvas_w: int, canvas_h: int) -> None:
         self._scene = scene
@@ -208,9 +218,7 @@ class BroadcastCanvasWidget(QWidget):
                 painter.drawRect(rect)
 
                 # Source label pill
-                font = QFont("DejaVu Sans", 8)
-                font.setBold(True)
-                painter.setFont(font)
+                painter.setFont(self._label_font)
                 tag = f"🔒 {src.name}" if src.locked else src.name
                 fm = painter.fontMetrics()
                 tw = fm.horizontalAdvance(tag) + 12
@@ -240,6 +248,10 @@ class BroadcastCanvasWidget(QWidget):
             if hit is not None:
                 self._selected_source_id = hit.id
                 self.source_selected.emit(hit.id)
+                self.update()
+            else:
+                self._selected_source_id = ""
+                self.source_selected.emit("")
                 self.update()
             self._show_context_menu(event.globalPosition().toPoint())
             return
@@ -379,20 +391,53 @@ class BroadcastCanvasWidget(QWidget):
 
     def _show_context_menu(self, global_pos) -> None:
         sel = self._selected_source()
-        if sel is None:
-            return
         menu = QMenu(self)
+
+        if sel is None:
+            def _add_c(parent_menu: QMenu, label: str, action_key: str) -> None:
+                act = QAction(label, menu)
+                act.triggered.connect(lambda: self.canvas_action_requested.emit(action_key))
+                parent_menu.addAction(act)
+
+            _add_c(menu, "+  Add Source...", "add_source")
+            q_menu = menu.addMenu("⚡  Quick Add Layer")
+            _add_c(q_menu, "🖥  Display / Screen Capture", "quick_add:screen")
+            _add_c(q_menu, "📷  Webcam / Camera", "quick_add:webcam")
+            _add_c(q_menu, "▶  Video / Starting Soon", "quick_add:media")
+            _add_c(q_menu, "T  Text Overlay", "quick_add:text")
+            _add_c(q_menu, "🖼  Image / Logo", "quick_add:image")
+            menu.addSeparator()
+            act_grid = QAction("⊞  Hide Composition Grid" if self.show_grid else "⊞  Show Rule-of-Thirds Grid", menu)
+            act_grid.triggered.connect(lambda: (setattr(self, "show_grid", not self.show_grid), self.update()))
+            menu.addAction(act_grid)
+            _add_c(menu, "⇆  Toggle Dual Stage", "toggle_studio_mode")
+            _add_c(menu, "📱  Toggle 9:16 Vertical Mode", "toggle_vertical")
+            menu.addSeparator()
+            _add_c(menu, "📸  Take Screenshot", "take_snapshot")
+            _add_c(menu, "⏪  Save Instant Replay", "save_replay")
+            menu.addSeparator()
+            _add_c(menu, "↶  Undo", "undo")
+            _add_c(menu, "↷  Redo", "redo")
+            menu.exec(global_pos)
+            return
 
         def _add(parent_menu: QMenu, label: str, action_key: str) -> None:
             act = QAction(label, menu)
             act.triggered.connect(lambda: self.action_requested.emit(action_key, sel.id))
             parent_menu.addAction(act)
 
-        _add(menu, "Properties...", "properties")
-        _add(menu, "Filters...", "filters")
+        _add(menu, "⚙  Properties...", "properties")
+        _add(menu, "✨  Filters && Effects...", "filters")
+        fx_menu = menu.addMenu("⚡  Quick Add Effect")
+        _add(fx_menu, "🟩  Green Screen (Chroma Key)", "quick_filter:chroma_key")
+        _add(fx_menu, "⭕  Circle / Rounded Cam Mask", "quick_filter:shape_mask")
+        _add(fx_menu, "🎨  Color Correction", "quick_filter:color_correction")
+        _add(fx_menu, "🌫  Background Blur", "quick_filter:bg_blur")
+        _add(fx_menu, "🎬  Cinematic Vignette", "quick_filter:vignette")
+        _add(menu, "✎  Rename Source...", "rename")
         menu.addSeparator()
 
-        t_menu = menu.addMenu("Transform")
+        t_menu = menu.addMenu("📐  Transform")
         _add(t_menu, "Fit to Screen", "fit_screen")
         _add(t_menu, "Stretch to Screen", "stretch_screen")
         _add(t_menu, "Center on Screen", "center_screen")
@@ -400,17 +445,17 @@ class BroadcastCanvasWidget(QWidget):
         _add(t_menu, "Rotate 90° CCW", "rotate_ccw")
         _add(t_menu, "Reset Transform", "reset_transform")
 
-        o_menu = menu.addMenu("Order")
+        o_menu = menu.addMenu("↕  Order")
         _add(o_menu, "Move Up", "move_up")
         _add(o_menu, "Move Down", "move_down")
         _add(o_menu, "Move to Top", "move_top")
         _add(o_menu, "Move to Bottom", "move_bottom")
 
         menu.addSeparator()
-        _add(menu, "Unlock Source" if sel.locked else "Lock Source", "toggle_lock")
-        _add(menu, "Hide Source" if sel.visible else "Show Source", "toggle_visible")
-        _add(menu, "Duplicate Source", "duplicate")
+        _add(menu, "🔓  Unlock Source" if sel.locked else "🔒  Lock Source", "toggle_lock")
+        _add(menu, "🙈  Hide Source" if sel.visible else "👁  Show Source", "toggle_visible")
+        _add(menu, "⧉  Duplicate Source", "duplicate")
         menu.addSeparator()
-        _add(menu, "Remove Source", "remove")
+        _add(menu, "🗑  Remove Source", "remove")
 
         menu.exec(global_pos)

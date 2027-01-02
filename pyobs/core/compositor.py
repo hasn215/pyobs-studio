@@ -53,16 +53,16 @@ def alpha_blit(canvas_bgr: np.ndarray, src_frame: np.ndarray, x: int, y: int, op
         canvas_bgr[dy1:dy2, dx1:dx2] = roi_src[:, :, :3]
         return
 
-    # Fixed-point uint16 alpha blend (avoids ~25 MB float32 allocations per 1080p layer!)
+    # Fixed-point division-free uint16 alpha blend (exact rounded /255, zero float32 allocs!)
     if op >= 0.999:
         a = alpha_u8.astype(np.uint16)[:, :, None]
     else:
         op_u16 = int(round(op * 255.0))
-        a = ((alpha_u8.astype(np.uint16) * op_u16 + 127) // 255)[:, :, None]
+        t0 = alpha_u8.astype(np.uint16) * op_u16 + 128
+        a = ((t0 + (t0 >> 8)) >> 8)[:, :, None]
     inv_a = 255 - a
-    canvas_bgr[dy1:dy2, dx1:dx2] = (
-        (roi_src[:, :, :3].astype(np.uint16) * a + roi_dst.astype(np.uint16) * inv_a + 127) // 255
-    ).astype(np.uint8)
+    t = roi_src[:, :, :3].astype(np.uint16) * a + roi_dst.astype(np.uint16) * inv_a + 128
+    canvas_bgr[dy1:dy2, dx1:dx2] = ((t + (t >> 8)) >> 8).astype(np.uint8)
 
 
 def rotate_bgra(frame_bgra: np.ndarray, angle_deg: float) -> Tuple[np.ndarray, int, int]:
@@ -176,6 +176,7 @@ class SceneCompositor:
                 return np.zeros((ch, cw, 3), dtype=np.uint8)
 
             canvas: Optional[np.ndarray] = None
+            canvas_borrowed = False
 
             # Sources stored bottom-to-top (index 0 = background, -1 = foreground)
             for src in list(scene.sources):
@@ -199,7 +200,8 @@ class SceneCompositor:
                 px = int(round(src.x)) + dx
                 py = int(round(src.y)) + dy
 
-                # Zero-overhead fast path: bottom opaque full-canvas BGR layer skips np.zeros allocation!
+                # Zero-copy fast path: bottom opaque full-canvas BGR layer borrows the frame directly
+                # and only copies if a second layer actually composites on top of it!
                 if (
                     canvas is None
                     and rot_frame.ndim == 3
@@ -210,11 +212,15 @@ class SceneCompositor:
                     and rot_frame.shape[0] == ch
                     and src.opacity >= 0.999
                 ):
-                    canvas = rot_frame.copy()
+                    canvas = rot_frame
+                    canvas_borrowed = True
                     continue
 
                 if canvas is None:
                     canvas = np.zeros((ch, cw, 3), dtype=np.uint8)
+                elif canvas_borrowed:
+                    canvas = canvas.copy()
+                    canvas_borrowed = False
 
                 alpha_blit(canvas, rot_frame, px, py, opacity=src.opacity)
 
