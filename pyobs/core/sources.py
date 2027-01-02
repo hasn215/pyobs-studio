@@ -501,7 +501,7 @@ def _create_mss():
 
 
 class ScreenCaptureSource(BaseSource):
-    """High-FPS, razor-sharp desktop monitor capture using mss + INTER_AREA scaling."""
+    """High-FPS monitor capture: Windows DXGI GPU Desktop Duplication (up to 240 FPS) + cross-platform MSS fallback."""
 
     def __init__(self, config: SourceConfig):
         super().__init__(config)
@@ -515,8 +515,27 @@ class ScreenCaptureSource(BaseSource):
         self._placeholder_key: Optional[Tuple[int, int, str]] = None
         self._placeholder_frame: Optional[np.ndarray] = None
         self._stop_event = threading.Event()
-        self._thread = threading.Thread(target=self._capture_loop, daemon=True)
-        self._thread.start()
+
+        # DXGI GPU capture state (Windows)
+        self._dxgi_key: Optional[Tuple[int, int]] = None
+        self._dxgi_worker = None
+        self._dxgi_mon_idx: int = -1
+        self._dxgi_disabled: bool = False
+        self._active_backend: str = "MSS"
+
+        self._mss_thread: Optional[threading.Thread] = None
+        if not self._try_attach_dxgi():
+            self._start_mss_thread()
+
+    @staticmethod
+    def is_dxgi_available() -> bool:
+        from pyobs.core.dxgi_capture import is_dxgi_available
+
+        return is_dxgi_available()
+
+    @property
+    def active_backend(self) -> str:
+        return self._active_backend
 
     @staticmethod
     def list_monitors() -> List[Dict[str, Any]]:
@@ -537,6 +556,69 @@ class ScreenCaptureSource(BaseSource):
         except Exception:
             return []
 
+    def _wants_dxgi(self) -> bool:
+        if self._dxgi_disabled:
+            return False
+        backend = str(self.config.settings.get("capture_backend", "auto")).lower()
+        if backend == "mss":
+            return False
+        mon_idx = int(self.config.settings.get("monitor_index", 1))
+        if mon_idx <= 0:
+            # Monitor 0 ("All Monitors") spans virtual desktop -> handled cleanly by MSS
+            return False
+        return self.is_dxgi_available()
+
+    def _try_attach_dxgi(self) -> bool:
+        if not self._wants_dxgi():
+            return False
+        from pyobs.core.dxgi_capture import get_dxgi_manager
+
+        mon_idx = int(self.config.settings.get("monitor_index", 1))
+        target_fps = int(self.config.settings.get("target_fps", 60))
+        res = get_dxgi_manager().acquire(mon_idx, target_fps=target_fps)
+        if res is None:
+            return False
+        self._dxgi_key, self._dxgi_worker = res
+        self._dxgi_mon_idx = mon_idx
+        self._active_backend = "DXGI GPU"
+        return True
+
+    def _detach_dxgi(self) -> None:
+        if self._dxgi_key is not None:
+            from pyobs.core.dxgi_capture import get_dxgi_manager
+
+            get_dxgi_manager().release(self._dxgi_key)
+        self._dxgi_key = None
+        self._dxgi_worker = None
+        self._dxgi_mon_idx = -1
+
+    def _start_mss_thread(self) -> None:
+        if self._mss_thread is not None and self._mss_thread.is_alive():
+            return
+        self._active_backend = "MSS"
+        self._mss_thread = threading.Thread(target=self._capture_loop, name="mss-screen-cap", daemon=True)
+        self._mss_thread.start()
+
+    def update_config(self, config: SourceConfig) -> None:
+        super().update_config(config)
+        backend = str(config.settings.get("capture_backend", "auto")).lower()
+        if backend != "mss" and self._dxgi_disabled and backend == "dxgi":
+            self._dxgi_disabled = False
+        mon_idx = int(config.settings.get("monitor_index", 1))
+        target_fps = int(config.settings.get("target_fps", 60))
+
+        if self._wants_dxgi():
+            if self._dxgi_worker is None or self._dxgi_mon_idx != mon_idx:
+                self._detach_dxgi()
+                if not self._try_attach_dxgi():
+                    self._start_mss_thread()
+            else:
+                self._dxgi_worker.set_target_fps(target_fps)
+        else:
+            if self._dxgi_worker is not None:
+                self._detach_dxgi()
+            self._start_mss_thread()
+
     def _capture_loop(self) -> None:
         if mss is None:
             self._error = "mss library not installed"
@@ -554,6 +636,11 @@ class ScreenCaptureSource(BaseSource):
 
         try:
             while not self._stop_event.is_set():
+                # Yield cleanly if DXGI GPU capture is actively serving frames
+                if self._dxgi_worker is not None:
+                    self._stop_event.wait(0.25)
+                    continue
+
                 t0 = time.perf_counter()
                 if (t0 - self._last_access_time) > 0.8 and self._frame_seq > 0:
                     self._stop_event.wait(0.1)
@@ -589,8 +676,9 @@ class ScreenCaptureSource(BaseSource):
                     self._stop_event.wait(0.25)
                     continue
 
+                target_fps = max(15, min(120, int(self.config.settings.get("target_fps", 60))))
                 elapsed = time.perf_counter() - t0
-                sleep_time = max(0.002, (1.0 / 60.0) - elapsed)
+                sleep_time = max(0.002, (1.0 / float(target_fps)) - elapsed)
                 self._stop_event.wait(sleep_time)
         finally:
             try:
@@ -602,17 +690,37 @@ class ScreenCaptureSource(BaseSource):
         w = max(2, int(target_w))
         h = max(2, int(target_h))
         self._last_access_time = time.perf_counter()
-        with self._lock:
-            frame = self._latest_bgra
-            seq = self._frame_seq
-            err = self._error
+
+        frame: Optional[np.ndarray] = None
+        seq = 0
+        err: Optional[str] = None
+
+        if self._dxgi_worker is not None:
+            dx_frame, dx_seq, dx_err, dx_failed = self._dxgi_worker.get_latest()
+            if dx_failed:
+                # Automatically fall back to MSS if DXGI fails on this monitor/driver
+                self._dxgi_disabled = True
+                self._detach_dxgi()
+                self._start_mss_thread()
+            else:
+                frame = dx_frame
+                seq = dx_seq
+                err = dx_err
+
+        if self._dxgi_worker is None:
+            with self._lock:
+                frame = self._latest_bgra
+                seq = self._frame_seq
+                err = self._error
+
         if frame is None:
-            msg = err or "Initializing monitor capture..."
+            msg = err or f"Initializing {self._active_backend} monitor capture..."
             pkey = (w, h, msg)
             if self._placeholder_key != pkey or self._placeholder_frame is None:
                 self._placeholder_key = pkey
                 self._placeholder_frame = _make_placeholder_card(w, h, "Screen Capture", msg)
             return self._placeholder_frame
+
         sharpen = bool(self.config.settings.get("sharpen_text", True))
         cache_key = (seq, w, h, sharpen)
         if self._scaled_cache_key == cache_key and self._scaled_cache is not None:
@@ -634,8 +742,9 @@ class ScreenCaptureSource(BaseSource):
     def close(self) -> None:
         super().close()
         self._stop_event.set()
-        if self._thread.is_alive():
-            self._thread.join(timeout=0.8)
+        self._detach_dxgi()
+        if self._mss_thread is not None and self._mss_thread.is_alive():
+            self._mss_thread.join(timeout=0.8)
 
 
 def _open_camera_capture(dev_idx: int) -> cv2.VideoCapture:
@@ -1070,4 +1179,8 @@ def create_source_backend(config: SourceConfig) -> BaseSource:
         return TickerSource(config)
     if st == SourceType.SLIDESHOW.value:
         return SlideshowSource(config)
+    if st == SourceType.BROWSER.value:
+        from pyobs.core.browser_source import BrowserSource
+
+        return BrowserSource(config)
     return ColorSource(config)

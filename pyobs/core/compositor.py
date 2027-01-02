@@ -154,6 +154,10 @@ class SceneCompositor:
             backend.update_config(src)
         return backend
 
+    def get_source_backend(self, source_id: str) -> Optional[BaseSource]:
+        with self._lock:
+            return self._backends.get(source_id)
+
     def prune_unused_sources(self) -> None:
         with self._lock:
             live_ids = {s.id for sc in self.project.scenes for s in sc.sources}

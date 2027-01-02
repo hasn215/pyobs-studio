@@ -166,6 +166,7 @@ class _SourceRowWidget(QWidget):
             SourceType.TIMER.value: "⏱",
             SourceType.TICKER.value: "📰",
             SourceType.SLIDESHOW.value: "🎞",
+            SourceType.BROWSER.value: "🌐",
         }
         icon_lbl = QLabel(type_icons.get(source.source_type, "•"))
         icon_lbl.setFixedWidth(18)
@@ -1120,6 +1121,7 @@ class MainWindow(QMainWindow):
             q_menu = menu.addMenu("⚡  Quick Add Layer")
             _add_c(q_menu, "🖥  Display / Screen Capture", "quick_add:screen")
             _add_c(q_menu, "📷  Webcam / Camera", "quick_add:webcam")
+            _add_c(q_menu, "🌐  Browser Source (Alerts / Chat)", "quick_add:browser")
             _add_c(q_menu, "▶  Video / Starting Soon", "quick_add:media")
             _add_c(q_menu, "T  Text Overlay", "quick_add:text")
             _add_c(q_menu, "🖼  Image / Logo", "quick_add:image")
@@ -1138,6 +1140,11 @@ class MainWindow(QMainWindow):
             act = QAction(label, menu)
             act.triggered.connect(lambda: self._handle_source_action(action_key, sid))
             parent_menu.addAction(act)
+
+        if src.source_type == SourceType.BROWSER.value:
+            _add(menu, "🔄  Reload Browser Page", "reload_browser")
+            _add(menu, "🖱  Interact with Browser...", "interact_browser")
+            menu.addSeparator()
 
         _add(menu, "⚙  Properties...", "properties")
         _add(menu, "✨  Filters && Effects...", "filters")
@@ -1285,6 +1292,7 @@ class MainWindow(QMainWindow):
         type_map = {
             "screen": (SourceType.SCREEN, "Display Capture"),
             "webcam": (SourceType.WEBCAM, "Webcam"),
+            "browser": (SourceType.BROWSER, "Browser Alerts"),
             "media": (SourceType.MEDIA, "Video / Starting Soon"),
             "text": (SourceType.TEXT, "Text Overlay"),
             "image": (SourceType.IMAGE, "Image / Logo"),
@@ -1343,6 +1351,9 @@ class MainWindow(QMainWindow):
         elif stype == SourceType.TIMER:
             w, h = min(760.0, cw * 0.5), 160.0
             x, y = (cw - w) / 2.0, (ch - h) / 2.0
+        elif stype == SourceType.BROWSER:
+            w, h = min(800.0, cw * 0.55), min(450.0, ch * 0.45)
+            x, y = (cw - w) / 2.0, max(24.0, ch * 0.08)
         else:
             w, h = cw * 0.5, ch * 0.5
             x, y = (cw - w) / 2.0, (ch - h) / 2.0
@@ -1351,7 +1362,17 @@ class MainWindow(QMainWindow):
         scene.sources.append(src)
         self._selected_source_id = src.id
         self._refresh_sources_list()
-        if stype in (SourceType.IMAGE, SourceType.MEDIA, SourceType.TEXT, SourceType.COLOR, SourceType.WEBCAM, SourceType.TIMER, SourceType.TICKER, SourceType.SLIDESHOW):
+        if stype in (
+            SourceType.IMAGE,
+            SourceType.MEDIA,
+            SourceType.TEXT,
+            SourceType.COLOR,
+            SourceType.WEBCAM,
+            SourceType.TIMER,
+            SourceType.TICKER,
+            SourceType.SLIDESHOW,
+            SourceType.BROWSER,
+        ):
             res = SourcePropertiesDialog(src, self).exec()
             if res != QDialog.DialogCode.Accepted:
                 if src in scene.sources:
@@ -1388,13 +1409,25 @@ class MainWindow(QMainWindow):
             return
         src = scene.sources[idx]
         cw, ch = float(self.project.video.canvas_width), float(self.project.video.canvas_height)
-        if action not in ("properties", "filters", "rename"):
+        if action not in ("properties", "filters", "rename", "reload_browser", "interact_browser"):
             self._push_undo_state()
 
         if action == "properties":
             SourcePropertiesDialog(src, self).exec()
         elif action == "filters":
             FiltersDialog(src, self).exec()
+        elif action == "reload_browser":
+            src.settings["reload_nonce"] = int(src.settings.get("reload_nonce", 0)) + 1
+            be = self.compositor.get_source_backend(src.id)
+            if be is not None and hasattr(be, "reload"):
+                be.reload()
+            self._set_status(f"🔄 Reloaded browser layer: {src.name}")
+        elif action == "interact_browser":
+            be = self.compositor.get_source_backend(src.id)
+            if be is not None and hasattr(be, "open_interact_window") and be.open_interact_window():
+                self._set_status(f"🖱 Interacting with {src.name}")
+            else:
+                self._set_status("Interactive Chromium view is starting — try again in a second")
         elif action == "rename":
             new_name, ok = QInputDialog.getText(self, "Rename Layer", "Layer name:", text=src.name)
             if ok and new_name.strip():
@@ -1855,5 +1888,11 @@ class MainWindow(QMainWindow):
         self.replay_buffer.stop()
         self.outputs.shutdown()
         self.compositor.stop()
+        try:
+            from pyobs.core.dxgi_capture import get_dxgi_manager
+
+            get_dxgi_manager().shutdown()
+        except Exception:
+            pass
         self.mixer.stop()
         super().closeEvent(event)

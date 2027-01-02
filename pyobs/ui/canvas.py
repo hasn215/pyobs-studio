@@ -403,6 +403,7 @@ class BroadcastCanvasWidget(QWidget):
             q_menu = menu.addMenu("⚡  Quick Add Layer")
             _add_c(q_menu, "🖥  Display / Screen Capture", "quick_add:screen")
             _add_c(q_menu, "📷  Webcam / Camera", "quick_add:webcam")
+            _add_c(q_menu, "🌐  Browser Source (Alerts / Chat)", "quick_add:browser")
             _add_c(q_menu, "▶  Video / Starting Soon", "quick_add:media")
             _add_c(q_menu, "T  Text Overlay", "quick_add:text")
             _add_c(q_menu, "🖼  Image / Logo", "quick_add:image")
@@ -425,6 +426,11 @@ class BroadcastCanvasWidget(QWidget):
             act = QAction(label, menu)
             act.triggered.connect(lambda: self.action_requested.emit(action_key, sel.id))
             parent_menu.addAction(act)
+
+        if sel.source_type == "browser":
+            _add(menu, "🔄  Reload Browser Page", "reload_browser")
+            _add(menu, "🖱  Interact with Browser...", "interact_browser")
+            menu.addSeparator()
 
         _add(menu, "⚙  Properties...", "properties")
         _add(menu, "✨  Filters && Effects...", "filters")

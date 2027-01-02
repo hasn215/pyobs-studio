@@ -48,6 +48,8 @@ Everything (Python, FFmpeg, PortAudio, and Face Tracking) is bundled inside the 
 
 ## ✨ Why Studio One?
 
+- **⚡ Windows DXGI GPU Screen Capture (Up to 240 FPS)** — Uses Windows D3D11/DXGI Desktop Duplication directly from the GPU compositor with near-zero idle CPU and seamless fallback to `mss`.
+- **🌐 Live Chromium Browser Source (Alerts, Chat & Widgets)** — Drop in StreamElements, Streamlabs, chat boxes, or built-in transparent HTML/CSS/JS widgets with true alpha transparency, Custom CSS injection, and a live **Interact** window.
 - **📋 1-Click Copy for Discord (`Ctrl+F7`)** — Automatically shrinks your last clip to fit Discord's file limit (`< 10 MB` Free, `25 MB` Basic, `50 / 100 MB` Nitro) and copies the file straight to your clipboard. Just hit **`Ctrl+V`** in Discord.
 - **✂️ Visual Clips Gallery & 1-Second Lossless Trimmer** — Browse every clip by game/app (`All games`, `Desktop`, or auto-detected game folders). Click any clip, drag the dual orange handles, and hit **Save clip** to trim **losslessly in ~1 second** via FFmpeg stream copy.
 - **🎙️ Built-in 12-Voice Real-Time Voice Changer** — Switch live between *Studio Radio Host*, *Deep Bass / Titan*, *Chipmunk*, *Cyber Robot*, *Dark Demon*, *Walkie-Talkie*, *Megaphone*, *Sci-Fi Alien*, *Cathedral*, *8-Bit Retro*, and *Lo-Fi Telephone* — with **Test Voice**, **Hear Myself**, **Pitch Trim**, per-channel **Audio DSP** (Noise Gate, Compressor, 3-Band EQ), and an **8-Pad Soundboard**.

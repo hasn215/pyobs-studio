@@ -109,6 +109,21 @@ def build() -> Path:
     elif platform.system().lower() == "darwin" and icon_icns.is_file():
         cmd += ["--icon", str(icon_icns)]
 
+    if importlib.util.find_spec("PyQt6.QtWebEngineWidgets") is not None:
+        cmd += [
+            "--hidden-import", "PyQt6.QtWebEngineWidgets",
+            "--hidden-import", "PyQt6.QtWebEngineCore",
+            "--hidden-import", "PyQt6.QtNetwork",
+            "--hidden-import", "PyQt6.QtWebChannel",
+        ]
+
+    if platform.system().lower() == "windows" and importlib.util.find_spec("bettercam") is not None:
+        cmd += [
+            "--hidden-import", "bettercam",
+            "--hidden-import", "comtypes",
+            "--collect-submodules", "bettercam",
+        ]
+
     if importlib.util.find_spec("_sounddevice_data") is not None:
         cmd += ["--collect-binaries", "_sounddevice_data"]
 

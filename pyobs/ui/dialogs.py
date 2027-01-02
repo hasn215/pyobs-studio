@@ -49,8 +49,9 @@ from pyobs.models import (
 )
 
 SOURCE_CATALOG: List[Tuple[SourceType, str, str]] = [
-    (SourceType.SCREEN, "Display Capture (Sharp 60Hz Screen)", "Razor-sharp desktop monitor capture with text enhancement"),
+    (SourceType.SCREEN, "Display Capture (DXGI GPU / 240Hz)", "Ultra-fast Windows DXGI GPU Desktop Duplication & sharp scaling"),
     (SourceType.WEBCAM, "Video Capture Device (Webcam)", "Capture from a connected camera"),
+    (SourceType.BROWSER, "Browser Source (Alerts, Chat & Widgets)", "Live Chromium overlay for StreamElements, Streamlabs, chat & custom HTML"),
     (SourceType.IMAGE, "Image", "PNG, JPG, WEBP overlay or background with alpha"),
     (SourceType.TEXT, "Text Overlay", "Styled lower-thirds, titles, and banners"),
     (SourceType.TIMER, "Countdown Timer / Clock / Stopwatch", "Live stream countdown, wall clock, or speedrun timer"),
@@ -248,6 +249,26 @@ class SourcePropertiesDialog(QDialog):
             sharp_cb.setChecked(bool(s.get("sharpen_text", True)))
             sharp_cb.toggled.connect(lambda v: self._set_setting("sharpen_text", v))
             form.addRow("", sharp_cb)
+
+            eng_combo = QComboBox()
+            dxgi_ok = ScreenCaptureSource.is_dxgi_available()
+            eng_combo.addItem("⚡ Auto (DXGI GPU → MSS)" if dxgi_ok else "Auto (DXGI GPU on Windows / MSS)", "auto")
+            eng_combo.addItem("⚡ DXGI GPU (Desktop Duplication)", "dxgi")
+            eng_combo.addItem("MSS Compatibility Mode", "mss")
+            ei = eng_combo.findData(str(s.get("capture_backend", "auto")).lower())
+            if ei >= 0:
+                eng_combo.setCurrentIndex(ei)
+            eng_combo.currentIndexChanged.connect(lambda _: self._set_setting("capture_backend", str(eng_combo.currentData())))
+            form.addRow("Capture Engine:", eng_combo)
+
+            fps_combo = QComboBox()
+            for fps in (30, 60, 120, 144, 240):
+                fps_combo.addItem(f"{fps} FPS", fps)
+            fi = fps_combo.findData(int(s.get("target_fps", 60)))
+            if fi >= 0:
+                fps_combo.setCurrentIndex(fi)
+            fps_combo.currentIndexChanged.connect(lambda _: self._set_setting("target_fps", int(fps_combo.currentData())))
+            form.addRow("Max Capture FPS:", fps_combo)
 
         elif st == SourceType.WEBCAM.value:
             dev_spin = QSpinBox()
@@ -459,6 +480,95 @@ class SourcePropertiesDialog(QDialog):
             clk_cb.setChecked(bool(s.get("show_clock", True)))
             clk_cb.toggled.connect(lambda v: self._set_setting("show_clock", v))
             form.addRow("", clk_cb)
+
+        elif st == SourceType.BROWSER.value:
+            from pyobs.core.browser_source import BROWSER_WIDGET_PRESETS, DEFAULT_BROWSER_CSS, HAS_WEBENGINE
+
+            preset_combo = QComboBox()
+            self.browser_preset_combo = preset_combo
+            for pid, plbl, _purl, _phtml in BROWSER_WIDGET_PRESETS:
+                preset_combo.addItem(plbl, pid)
+            cur_preset = str(s.get("preset", "url" if s.get("url") else "alert_demo"))
+            pi = preset_combo.findData(cur_preset)
+            if pi >= 0:
+                preset_combo.setCurrentIndex(pi)
+
+            url_edit = QLineEdit(str(s.get("url", "")))
+            self.browser_url_edit = url_edit
+            url_edit.setPlaceholderText("https://streamelements.com/overlay/...  or leave blank for preset widget")
+            url_edit.textChanged.connect(lambda t: self._set_setting("url", t.strip()))
+
+            def _apply_preset(_idx: int) -> None:
+                pid = str(preset_combo.currentData() or "url")
+                self._set_setting("preset", pid)
+                for p_id, _plbl, p_url, p_html in BROWSER_WIDGET_PRESETS:
+                    if p_id == pid:
+                        if p_html:
+                            self._set_setting("html", p_html)
+                            self._set_setting("url", "")
+                            url_edit.blockSignals(True)
+                            url_edit.setText("")
+                            url_edit.blockSignals(False)
+                        else:
+                            self._set_setting("html", "")
+                        break
+
+            preset_combo.currentIndexChanged.connect(_apply_preset)
+            form.addRow("Quick Preset:", preset_combo)
+            form.addRow("URL:", url_edit)
+
+            res_row = QHBoxLayout()
+            bw_spin = QSpinBox()
+            bw_spin.setRange(120, 3840)
+            bw_spin.setValue(int(s.get("width", 800)))
+            bw_spin.setSuffix(" px")
+            bw_spin.valueChanged.connect(lambda v: self._set_setting("width", int(v)))
+
+            bh_spin = QSpinBox()
+            bh_spin.setRange(80, 2160)
+            bh_spin.setValue(int(s.get("height", 450)))
+            bh_spin.setSuffix(" px")
+            bh_spin.valueChanged.connect(lambda v: self._set_setting("height", int(v)))
+
+            fps_spin = QSpinBox()
+            fps_spin.setRange(5, 60)
+            fps_spin.setValue(int(s.get("fps", 30)))
+            fps_spin.setSuffix(" FPS")
+            fps_spin.valueChanged.connect(lambda v: self._set_setting("fps", int(v)))
+
+            res_row.addWidget(QLabel("W:"))
+            res_row.addWidget(bw_spin)
+            res_row.addWidget(QLabel("H:"))
+            res_row.addWidget(bh_spin)
+            res_row.addWidget(fps_spin)
+            form.addRow("Browser Viewport:", res_row)
+
+            trans_cb = QCheckBox("Transparent background (recommended for stream alerts & chat)")
+            trans_cb.setChecked(bool(s.get("transparent", True)))
+            trans_cb.toggled.connect(lambda v: self._set_setting("transparent", v))
+            form.addRow("", trans_cb)
+
+            mute_cb = QCheckBox("Mute browser audio")
+            mute_cb.setChecked(bool(s.get("mute_audio", False)))
+            mute_cb.toggled.connect(lambda v: self._set_setting("mute_audio", v))
+            form.addRow("", mute_cb)
+
+            css_edit = QPlainTextEdit(str(s.get("custom_css", DEFAULT_BROWSER_CSS)))
+            self.browser_css_edit = css_edit
+            css_edit.setMaximumHeight(68)
+            css_edit.textChanged.connect(lambda: self._set_setting("custom_css", css_edit.toPlainText()))
+            form.addRow("Custom CSS:", css_edit)
+
+            act_row = QHBoxLayout()
+            reload_btn = QPushButton("🔄 Reload Page")
+            reload_btn.clicked.connect(
+                lambda: self._set_setting("reload_nonce", int(self.source.settings.get("reload_nonce", 0)) + 1)
+            )
+            eng_lbl = QLabel("Engine: Chromium (WebEngine Ready)" if HAS_WEBENGINE else "Engine: Fallback (PyQt6-WebEngine missing)")
+            eng_lbl.setStyleSheet("color: #6ee7b7; font-size: 11px;" if HAS_WEBENGINE else "color: #fbbf24; font-size: 11px;")
+            act_row.addWidget(reload_btn)
+            act_row.addWidget(eng_lbl, 1)
+            form.addRow("", act_row)
 
     def _restore_snapshot(self) -> None:
         restored = SourceConfig.from_dict(self._snapshot)

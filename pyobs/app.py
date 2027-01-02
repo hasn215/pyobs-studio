@@ -5,7 +5,14 @@ from __future__ import annotations
 import os
 import sys
 
+from PyQt6.QtCore import Qt
 from PyQt6.QtWidgets import QApplication
+
+try:
+    # Must be imported before QApplication is created for Chromium WebEngine support
+    from PyQt6 import QtWebEngineWidgets as _qt_webengine  # noqa: F401
+except Exception:
+    _qt_webengine = None
 
 from pyobs import __app_name__, __version__
 from pyobs.ui.main_window import MainWindow, _make_app_icon
@@ -21,7 +28,8 @@ def main() -> int:
         except Exception:
             pass
 
-    app = QApplication(sys.argv)
+    QApplication.setAttribute(Qt.ApplicationAttribute.AA_ShareOpenGLContexts, True)
+    app = QApplication(sys.argv or ["studio-one"])
     app.setApplicationName(__app_name__)
     app.setApplicationVersion(__version__)
     app.setStyle("Fusion")

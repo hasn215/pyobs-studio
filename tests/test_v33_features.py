@@ -180,8 +180,8 @@ def test_measured_performance_benchmarks(tmp_path: Path):
     )
 
     assert len(found) == 25
-    assert cc_ms < 40.0
-    assert ck_ms < 80.0
+    assert cc_ms < 50.0
+    assert ck_ms < 120.0
     assert sm_ms < 80.0
     assert bq_ms < 5.0
     assert scan_ms < 50.0

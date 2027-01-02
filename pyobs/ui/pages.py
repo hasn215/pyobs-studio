@@ -143,6 +143,21 @@ class RecordingQualityPage(QWidget):
         self.mouse_toggle = ToggleSwitch(project.recording.show_mouse)
         self.mouse_toggle.toggled.connect(self._on_mouse_toggled)
         disp_card.add_row("Show the mouse", self.mouse_toggle)
+
+        self.cap_engine_combo = QComboBox()
+        dxgi_avail = ScreenCaptureSource.is_dxgi_available()
+        self.cap_engine_combo.addItem(
+            "⚡ Auto (DXGI GPU Active)" if dxgi_avail else "Auto (DXGI GPU on Windows / MSS)",
+            "auto",
+        )
+        self.cap_engine_combo.addItem("⚡ DXGI GPU (Desktop Duplication)", "dxgi")
+        self.cap_engine_combo.addItem("MSS Compatibility Mode", "mss")
+        self.cap_engine_combo.currentIndexChanged.connect(self._on_capture_engine_changed)
+        disp_card.add_row(
+            "Capture engine",
+            self.cap_engine_combo,
+            "DXGI GPU captures games directly from Windows DWM at up to 240 FPS with minimal CPU",
+        )
         lay.addWidget(disp_card)
 
         # Card 3: Quality (for replays and recordings)
@@ -219,6 +234,12 @@ class RecordingQualityPage(QWidget):
         self.project.recording.show_mouse = bool(visible)
         for src in self._iter_screen_sources():
             src.settings["capture_cursor"] = bool(visible)
+        self.settings_changed.emit()
+
+    def _on_capture_engine_changed(self) -> None:
+        eng = str(self.cap_engine_combo.currentData() or "auto")
+        for src in self._iter_screen_sources():
+            src.settings["capture_backend"] = eng
         self.settings_changed.emit()
 
     def sync_from_project(self) -> None:
@@ -317,7 +338,10 @@ class RecordingQualityPage(QWidget):
     def _on_fps_changed(self) -> None:
         fps = self.fps_combo.currentData()
         if fps:
-            self.project.video.fps = int(fps)
+            fps_i = int(fps)
+            self.project.video.fps = fps_i
+            for src in self._iter_screen_sources():
+                src.settings["target_fps"] = fps_i
             self._update_replay_labels(self.rep_slider.value())
             self.settings_changed.emit()
 

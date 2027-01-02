@@ -19,6 +19,7 @@ class SourceType(str, Enum):
     TIMER = "timer"
     TICKER = "ticker"
     SLIDESHOW = "slideshow"
+    BROWSER = "browser"
 
 
 class FilterType(str, Enum):
@@ -225,7 +226,13 @@ class SourceConfig:
     @classmethod
     def default_settings(cls, source_type: SourceType) -> Dict[str, Any]:
         if source_type == SourceType.SCREEN:
-            return {"monitor_index": 1, "capture_cursor": True, "sharpen_text": True}
+            return {
+                "monitor_index": 1,
+                "capture_cursor": True,
+                "sharpen_text": True,
+                "capture_backend": "auto",  # auto (DXGI GPU -> MSS) | dxgi | mss
+                "target_fps": 60,
+            }
         if source_type == SourceType.WEBCAM:
             return {"device_index": 0, "width": 1920, "height": 1080, "fps": 30}
         if source_type == SourceType.IMAGE:
@@ -278,6 +285,19 @@ class SourceConfig:
                 "folder": "",
                 "interval_sec": 5.0,
                 "keep_aspect": True,
+            }
+        if source_type == SourceType.BROWSER:
+            return {
+                "url": "",
+                "html": "",
+                "preset": "alert_demo",
+                "width": 800,
+                "height": 450,
+                "fps": 30,
+                "custom_css": "body { background-color: rgba(0, 0, 0, 0) !important; margin: 0 auto; overflow: hidden; }",
+                "transparent": True,
+                "mute_audio": False,
+                "reload_nonce": 0,
             }
         return {}
 
