@@ -86,14 +86,37 @@ class VoiceChangerPanel(QWidget):
         top.addWidget(self.test_btn)
         root.addLayout(top)
 
-        self.hear_cb = QCheckBox("Hear Myself (Live Mic Monitor — use headphones)")
+        opts_row = QHBoxLayout()
+        self.hear_cb = QCheckBox("Hear Myself (headphones)")
         self.hear_cb.setToolTip("Use headphones when monitoring your mic to prevent speaker echo")
         self.hear_cb.setChecked(config.hear_myself)
         self.hear_cb.toggled.connect(self._on_hear_toggled)
-        root.addWidget(self.hear_cb)
+
+        self.ptt_cb = QCheckBox("Push-to-Talk FX")
+        self.ptt_cb.setToolTip("Only apply Voice Changer while holding the Push-to-Talk button or toggle hotkey")
+        self.ptt_cb.setChecked(bool(getattr(config, "push_to_talk", False)))
+        self.ptt_cb.toggled.connect(self._on_ptt_toggled)
+
+        self.ptt_hold_btn = QPushButton("Hold PTT")
+        self.ptt_hold_btn.setObjectName("toolBtn")
+        self.ptt_hold_btn.setVisible(self.ptt_cb.isChecked())
+        self.ptt_hold_btn.pressed.connect(lambda: setattr(self.mixer, "ptt_pressed", True))
+        self.ptt_hold_btn.released.connect(lambda: setattr(self.mixer, "ptt_pressed", False))
+
+        self.vmic_btn = QPushButton("🎧 Discord Mic Guide")
+        self.vmic_btn.setObjectName("toolBtn")
+        self.vmic_btn.setToolTip("How to route Studio One's Voice Changer + Soundboard straight into Discord & games")
+        self.vmic_btn.clicked.connect(self._show_virtual_mic_guide)
+
+        opts_row.addWidget(self.hear_cb)
+        opts_row.addWidget(self.ptt_cb)
+        opts_row.addWidget(self.ptt_hold_btn)
+        opts_row.addStretch(1)
+        opts_row.addWidget(self.vmic_btn)
+        root.addLayout(opts_row)
 
         self.search_edit = QLineEdit()
-        self.search_edit.setPlaceholderText("🔍 Filter 26 voices (Woman, Man, Xbox Mic, Anime, Narrator...)")
+        self.search_edit.setPlaceholderText("🔍 Filter 27 voices (Woman, Man, Auto-Tune, Xbox Mic, Anime...)")
         self.search_edit.setClearButtonEnabled(True)
         self.search_edit.textChanged.connect(self._filter_voices)
         root.addWidget(self.search_edit)
@@ -197,6 +220,11 @@ class VoiceChangerPanel(QWidget):
         self.hear_cb.setChecked(config.hear_myself)
         self.hear_cb.blockSignals(False)
 
+        self.ptt_cb.blockSignals(True)
+        self.ptt_cb.setChecked(bool(getattr(config, "push_to_talk", False)))
+        self.ptt_cb.blockSignals(False)
+        self.ptt_hold_btn.setVisible(self.ptt_cb.isChecked())
+
         btn = self._buttons.get(config.preset, self._buttons.get("normal"))
         if btn is not None:
             btn.setChecked(True)
@@ -228,6 +256,24 @@ class VoiceChangerPanel(QWidget):
         self.config.hear_myself = checked
         self.changed.emit()
 
+    def _on_ptt_toggled(self, checked: bool) -> None:
+        self.config.push_to_talk = bool(checked)
+        self.ptt_hold_btn.setVisible(bool(checked))
+        if not checked:
+            self.mixer.ptt_pressed = False
+        self.changed.emit()
+
+    def _show_virtual_mic_guide(self) -> None:
+        QMessageBox.information(
+            self,
+            "Send Voice Changer & Soundboard to Discord / Games",
+            "Want friends in Discord, VALORANT, or Fortnite to hear your Voice Changer & 30 Soundboard clips live?\n\n"
+            "1. Install the free VB-CABLE Virtual Audio Device (vb-audio.com/Cable).\n"
+            "2. Turn ON 'Hear Myself' in Studio One and set Windows default output (or Studio One monitor output) to 'CABLE Input'.\n"
+            "3. In Discord → Settings → Voice & Video → Input Device, choose 'CABLE Output'.\n\n"
+            "Tip: Assign global hotkeys to your favorite Soundboard pads (right-click any pad) to trigger sounds right inside fullscreen games!",
+        )
+
     def _on_pitch_changed(self, val: int) -> None:
         self.config.pitch_semitones = float(val)
         self.pitch_lbl.setText(f"{val:+d} st")
@@ -249,6 +295,7 @@ class SoundboardPanel(QWidget):
     """Clickable broadcast SFX pad grid mixed directly into stream & recording."""
 
     pad_triggered = pyqtSignal(str)
+    hotkeys_changed = pyqtSignal()
 
     def __init__(self, mixer: AudioMixer, pads: List[SoundPadConfig], parent: Optional[QWidget] = None):
         super().__init__(parent)
@@ -260,7 +307,7 @@ class SoundboardPanel(QWidget):
         root.setContentsMargins(8, 8, 8, 8)
         root.setSpacing(6)
 
-        hint = QLabel("30 real recorded SFX & voice reactions  •  Right-click any pad to bind custom MP3/WAV, adjust volume, or rename")
+        hint = QLabel("30 real recorded SFX & voice reactions  •  Right-click any pad to assign a global hotkey, load MP3/WAV, or adjust volume")
         hint.setWordWrap(True)
         hint.setStyleSheet("color: #8896b3; font-size: 11px;")
         root.addWidget(hint)
@@ -335,9 +382,11 @@ class SoundboardPanel(QWidget):
         cols = 3
         for idx, pad in enumerate(visible):
             icon = pad.emoji or "🔊"
-            btn = QPushButton(f"{icon} {pad.name}")
+            hk_tag = f"  [{pad.hotkey}]" if getattr(pad, "hotkey", "") else ""
+            btn = QPushButton(f"{icon} {pad.name}{hk_tag}")
             btn.setMinimumHeight(44)
-            btn.setToolTip(f"{pad.name} [{pad.category}] • Vol {int(round(pad.volume * 100))}% (Right-click for options)")
+            hk_tip = f" • Hotkey: {pad.hotkey}" if getattr(pad, "hotkey", "") else ""
+            btn.setToolTip(f"{pad.name} [{pad.category}] • Vol {int(round(pad.volume * 100))}%{hk_tip} (Right-click for options)")
             btn.setStyleSheet(
                 f"QPushButton {{ background-color: #161b28; border: 1px solid #2b354f; "
                 f"border-left: 4px solid {pad.color}; border-radius: 8px; padding: 6px 8px; font-weight: 700; font-size: 12px; text-align: left; }}"
@@ -373,12 +422,15 @@ class SoundboardPanel(QWidget):
         self.cat_combo.setCurrentIndex(0)
         self.search_edit.clear()
         self.rebuild(self.pads)
+        self.hotkeys_changed.emit()
 
     def _pad_menu(self, btn: QPushButton, pos, pad: SoundPadConfig) -> None:
         menu = QMenu(self)
         act_play = menu.addAction("▶  Play Sound")
         act_stop = menu.addAction("⏹  Stop All SFX")
         menu.addSeparator()
+        cur_hk = getattr(pad, "hotkey", "") or "None"
+        act_hk = menu.addAction(f"⌨  Assign Global Hotkey ({cur_hk})...")
         act_vol = menu.addAction(f"🔊  Set Pad Volume ({int(round(pad.volume * 100))}%)...")
         act_file = menu.addAction("🎵  Bind Custom MP3/WAV File...")
         act_rename = menu.addAction("✎  Rename Pad...")
@@ -391,6 +443,17 @@ class SoundboardPanel(QWidget):
             self._fire(pad)
         elif chosen == act_stop:
             self.mixer.soundboard.stop_all()
+        elif chosen == act_hk:
+            hk, ok = QInputDialog.getText(
+                self,
+                "Assign Global Soundboard Hotkey",
+                f"Global hotkey for '{pad.name}' (works in fullscreen games!)\nExamples: Ctrl+Alt+1, Alt+Numpad 1, Ctrl+Shift+A (leave blank to clear):",
+                text=getattr(pad, "hotkey", ""),
+            )
+            if ok:
+                pad.hotkey = hk.strip()
+                self.rebuild(self.pads)
+                self.hotkeys_changed.emit()
         elif chosen == act_vol:
             val, ok = QInputDialog.getInt(
                 self, "Pad Volume", f"Volume for {pad.name} (%):", int(round(pad.volume * 100)), 10, 150, 5
@@ -421,6 +484,7 @@ class SoundboardPanel(QWidget):
         elif chosen == act_del:
             self.pads[:] = [p for p in self.pads if p.id != pad.id]
             self.rebuild(self.pads)
+            self.hotkeys_changed.emit()
 
 
 # ---------------------------------------------------------------------------

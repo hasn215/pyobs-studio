@@ -208,6 +208,10 @@ class ClipTrimmerWidget(QWidget):
         self._playing = False
         self._pending_seek: Optional[float] = None
         self._trim_worker: Optional[_TrimWorker] = None
+        self._spike_worker = None
+        self._shorts_worker = None
+        self._spikes: List[float] = []
+        self._spike_idx: int = 0
 
         root = QVBoxLayout(self)
         root.setContentsMargins(24, 18, 24, 20)
@@ -254,19 +258,31 @@ class ClipTrimmerWidget(QWidget):
         foot = QHBoxLayout()
         self.play_btn = QPushButton("▶  Play")
         self.play_btn.clicked.connect(self.toggle_play)
-        tip = QLabel("Drag handles to trim • Space plays/pauses • Right-click video for quick trim options.")
+
+        self.btn_hype = QPushButton("⚡  Jump to Hype")
+        self.btn_hype.setToolTip("Jump straight to auto-detected loud clutch/laugh moments on the timeline")
+        self.btn_hype.setEnabled(False)
+        self.btn_hype.clicked.connect(self._jump_next_hype)
+
+        tip = QLabel("Gold ticks = hype spikes • Drag handles to trim • Space plays/pauses")
         tip.setStyleSheet("color: #8e99b3; font-size: 12px;")
 
         self.btn_back = QPushButton("Back")
         self.btn_back.clicked.connect(self._go_back)
+
+        self.btn_shorts = QPushButton("📱  9:16 Shorts")
+        self.btn_shorts.setToolTip("Export trimmed clip as 1080x1920 vertical TikTok / YouTube Shorts MP4")
+        self.btn_shorts.clicked.connect(self._export_shorts)
 
         self.btn_save = QPushButton("Save clip")
         self.btn_save.setObjectName("accentActionBtn")
         self.btn_save.clicked.connect(self._save_trimmed)
 
         foot.addWidget(self.play_btn)
+        foot.addWidget(self.btn_hype)
         foot.addWidget(tip, 1)
         foot.addWidget(self.btn_back)
+        foot.addWidget(self.btn_shorts)
         foot.addWidget(self.btn_save)
         root.addLayout(foot)
 
@@ -342,7 +358,101 @@ class ClipTrimmerWidget(QWidget):
         self.scrubber.set_duration(self._duration)
         self._on_range_changed(0.0, self._duration)
         self._seek_to(0.0)
+        self._spikes = []
+        self._spike_idx = 0
+        self.btn_hype.setEnabled(False)
+        self.btn_hype.setText("⚡  Scanning...")
+        self.btn_shorts.setEnabled(True)
+        self.btn_shorts.setText("📱  9:16 Shorts")
+        self._start_spike_scan(path)
         self.setFocus()
+
+    def _start_spike_scan(self, path: str) -> None:
+        from pyobs.core.clips import detect_audio_spikes
+
+        class _SpikeWorker(QThread):
+            done = pyqtSignal(str, list)
+
+            def run(self_inner) -> None:
+                self_inner.done.emit(path, detect_audio_spikes(path))
+
+        w = _SpikeWorker(self)
+        self._spike_worker = w
+
+        def _on_done(p: str, spikes: list) -> None:
+            if p != self._path:
+                return
+            self._spikes = list(spikes)
+            self._spike_idx = 0
+            self.scrubber.set_markers(self._spikes)
+            if self._spikes:
+                self.btn_hype.setEnabled(True)
+                self.btn_hype.setText(f"⚡  Hype ({len(self._spikes)})")
+            else:
+                self.btn_hype.setEnabled(False)
+                self.btn_hype.setText("⚡  No Spikes")
+
+        w.done.connect(_on_done)
+        w.finished.connect(w.deleteLater)
+        w.start()
+
+    def _jump_next_hype(self) -> None:
+        if not self._spikes:
+            return
+        ts = self._spikes[self._spike_idx % len(self._spikes)]
+        self._spike_idx = (self._spike_idx + 1) % len(self._spikes)
+        # Auto-frame a punchy 15-second clip window around the hype spike
+        s = max(0.0, ts - 8.0)
+        e = min(self._duration, ts + 7.0)
+        if e - s < 2.0:
+            s, e = 0.0, self._duration
+        self.scrubber.set_range(s, e)
+        self._seek_to(ts)
+
+    def _export_shorts(self) -> None:
+        if not self._path:
+            return
+        from pyobs.core.clips import export_vertical_clip
+
+        self._stop_playback()
+        s, e = self.scrubber.values()
+        self.btn_shorts.setEnabled(False)
+        self.btn_shorts.setText("📱  Exporting...")
+        path = self._path
+
+        class _ShortsWorker(QThread):
+            done = pyqtSignal(str)
+            failed = pyqtSignal(str)
+
+            def run(self_inner) -> None:
+                try:
+                    out = export_vertical_clip(path, s, e, style="blur_fill")
+                    self_inner.done.emit(out)
+                except Exception as exc:
+                    self_inner.failed.emit(str(exc))
+
+        w = _ShortsWorker(self)
+        self._shorts_worker = w
+
+        def _ok(out_path: str) -> None:
+            self.btn_shorts.setEnabled(True)
+            self.btn_shorts.setText("📱  9:16 Shorts")
+            self.clip_saved.emit(out_path)
+            QMessageBox.information(
+                self,
+                "9:16 Shorts Exported",
+                f"Saved TikTok / YouTube Shorts vertical clip:\n{out_path}",
+            )
+
+        def _err(err: str) -> None:
+            self.btn_shorts.setEnabled(True)
+            self.btn_shorts.setText("📱  9:16 Shorts")
+            QMessageBox.warning(self, "9:16 Export Failed", err)
+
+        w.done.connect(_ok)
+        w.failed.connect(_err)
+        w.finished.connect(w.deleteLater)
+        w.start()
 
     def _render_frame(self, bgr) -> None:
         if bgr is None or bgr.size == 0:
@@ -369,14 +479,15 @@ class ClipTrimmerWidget(QWidget):
         if self._cap is not None:
             self._cap.release()
             self._cap = None
-        w = self._trim_worker
-        if w is not None:
-            try:
-                if w.isRunning():
-                    w.wait(5000)
-            except RuntimeError:
-                pass
-            self._trim_worker = None
+        for attr in ("_trim_worker", "_spike_worker", "_shorts_worker"):
+            w = getattr(self, attr, None)
+            if w is not None:
+                try:
+                    if w.isRunning():
+                        w.wait(5000)
+                except RuntimeError:
+                    pass
+                setattr(self, attr, None)
 
     def hideEvent(self, event) -> None:
         self._stop_playback()

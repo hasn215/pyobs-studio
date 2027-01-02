@@ -8,15 +8,19 @@ import sys
 from PyQt6.QtCore import Qt
 from PyQt6.QtWidgets import QApplication
 
-try:
-    # Must be imported before QApplication is created for Chromium WebEngine support
-    from PyQt6 import QtWebEngineWidgets as _qt_webengine  # noqa: F401
-except Exception:
-    _qt_webengine = None
-
 from pyobs import __app_name__, __version__
 from pyobs.ui.main_window import MainWindow, _make_app_icon
 from pyobs.ui.theme import get_theme_qss
+
+
+def _probe_opencl() -> None:
+    try:
+        import cv2
+
+        if cv2.ocl.haveOpenCL():
+            cv2.ocl.setUseOpenCL(True)
+    except Exception:
+        pass
 
 
 def main() -> int:
@@ -28,6 +32,8 @@ def main() -> int:
         except Exception:
             pass
 
+    _probe_opencl()
+    # Set AA_ShareOpenGLContexts before QApplication so Chromium WebEngine can load lazily on demand
     QApplication.setAttribute(Qt.ApplicationAttribute.AA_ShareOpenGLContexts, True)
     app = QApplication(sys.argv or ["studio-one"])
     app.setApplicationName(__app_name__)

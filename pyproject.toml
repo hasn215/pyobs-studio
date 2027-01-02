@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "studio-one"
-version = "3.5.0"
-description = "Studio One — DXGI GPU game recorder, live Chromium browser alerts, Virtual Cam, Per-App Audio, 30 real soundboard clips, 26-voice changer, clips trimmer & in-app updater"
+version = "3.6.0"
+description = "Studio One — DXGI 240 FPS GPU recorder, Chromium Browser Source, Global Hotkeys, 3-Track Audio, 9:16 Shorts Trimmer, 27-Voice STFT Formant Changer, 30 Real Sounds & In-App Updater"
 requires-python = ">=3.10"
 dependencies = [
     "PyQt6>=6.6.0",

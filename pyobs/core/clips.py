@@ -402,3 +402,169 @@ def check_github_updates(repo: str = "hasn215/studio-one", current_version: str 
         return (_parse_semver(tag) > _parse_semver(current_version)), f"v{tag}" if tag else current_version, html_url
     except Exception as exc:
         return False, f"Offline ({exc.__class__.__name__})", f"https://github.com/{repo}/releases"
+
+
+# ---------------------------------------------------------------------------
+# Auto-Clip Highlights: Audio-Spike Detection, 9:16 Shorts Export & Game Detection
+# ---------------------------------------------------------------------------
+_KNOWN_GAME_SUBSTRINGS = (
+    "valorant", "fortnite", "minecraft", "javaw", "cs2", "csgo", "r5apex",
+    "cod", "warzone", "league", "overwatch", "rocketleague", "gta5", "gtav",
+    "eldenring", "robloxplayerbeta", "dota2", "pubg", "rainbowsix", "destiny2",
+    "cyberpunk2077", "bg3", "palworld", "helldivers", "marvel", "deadlock",
+    "among us", "terraria", "rustclient", "escapefromtarkov", "bf2042",
+)
+
+
+def is_known_game_name(proc_name: str) -> bool:
+    low = (proc_name or "").strip().lower()
+    if not low:
+        return False
+    return any(g in low for g in _KNOWN_GAME_SUBSTRINGS)
+
+
+def detect_active_game() -> Optional[str]:
+    """Return active game name if a known game is currently focused (or running foreground on Windows)."""
+    fg = detect_foreground_category()
+    if fg and fg != "Desktop" and is_known_game_name(fg):
+        return fg
+    if psutil is not None:
+        try:
+            for p in psutil.process_iter(["name"]):
+                nm = str(p.info.get("name") or "")
+                if is_known_game_name(nm):
+                    return Path(nm).stem
+        except Exception:
+            pass
+    return None
+
+
+def detect_audio_spikes(
+    video_path: str,
+    max_spikes: int = 8,
+    min_gap_sec: float = 2.0,
+) -> List[float]:
+    """Scan a clip's audio track with FFmpeg (8 kHz mono) and return timestamps (seconds) of loud hype/clutch moments."""
+    import numpy as np
+    from pyobs.core.output import _no_window_kwargs, find_ffmpeg
+
+    if not video_path or not os.path.isfile(video_path):
+        return []
+    ffmpeg_bin = find_ffmpeg()
+    if not ffmpeg_bin:
+        return []
+    try:
+        proc = subprocess.run(
+            [
+                ffmpeg_bin,
+                "-v", "error",
+                "-i", video_path,
+                "-vn",
+                "-ac", "1",
+                "-ar", "8000",
+                "-f", "f32le",
+                "pipe:1",
+            ],
+            capture_output=True,
+            timeout=20,
+            **_no_window_kwargs(),
+        )
+        if proc.returncode != 0 or not proc.stdout:
+            return []
+        pcm = np.frombuffer(proc.stdout, dtype=np.float32)
+        win = 2000  # 0.25s windows at 8 kHz
+        n_win = len(pcm) // win
+        if n_win < 3:
+            return []
+        frames = pcm[: n_win * win].reshape(n_win, win)
+        rms = np.sqrt(np.mean(frames * frames, axis=1))
+        med = float(np.median(rms))
+        std = float(np.std(rms))
+        peak = float(np.max(rms))
+        if peak < 0.015:
+            return []
+        # Adaptive spike threshold: clearly louder than median ambient audio
+        thresh = max(med * 1.9, med + 1.35 * std, peak * 0.45)
+        order = np.argsort(rms)[::-1]
+        chosen: List[float] = []
+        for idx in order:
+            val = float(rms[idx])
+            if val < thresh:
+                break
+            ts = round(float(idx) * 0.25 + 0.125, 2)
+            if all(abs(ts - prev) >= min_gap_sec for prev in chosen):
+                chosen.append(ts)
+                if len(chosen) >= max_spikes:
+                    break
+        chosen.sort()
+        return chosen
+    except Exception:
+        return []
+
+
+def export_vertical_clip(
+    input_path: str,
+    start_sec: float,
+    end_sec: float,
+    out_path: Optional[str] = None,
+    style: str = "blur_fill",
+    width: int = 1080,
+    height: int = 1920,
+) -> str:
+    """Export a trimmed clip as 9:16 TikTok / YouTube Shorts / Reels vertical MP4.
+
+    style:
+      - 'blur_fill': zoomed blurred background + crisp centered gameplay
+      - 'crop_center': clean fullscreen center vertical crop
+    """
+    from pyobs.core.output import _no_window_kwargs, find_ffmpeg
+
+    ffmpeg_bin = find_ffmpeg()
+    if not ffmpeg_bin:
+        raise RuntimeError("FFmpeg not found.")
+    if not os.path.isfile(input_path):
+        raise FileNotFoundError(input_path)
+
+    src = Path(input_path)
+    start_sec = max(0.0, float(start_sec))
+    dur = max(0.2, float(end_sec) - start_sec)
+
+    if out_path is None:
+        base = src.with_name(f"{src.stem}_shorts_9x16.mp4")
+        cand = base
+        idx = 2
+        while cand.exists():
+            cand = src.with_name(f"{src.stem}_shorts_9x16_{idx}.mp4")
+            idx += 1
+        out_path = str(cand)
+
+    w = max(360, int(width) - (int(width) % 2))
+    h = max(640, int(height) - (int(height) % 2))
+
+    if style == "crop_center":
+        vf = f"scale={w}:{h}:force_original_aspect_ratio=increase,crop={w}:{h},setsar=1"
+        filter_args = ["-vf", vf]
+    else:
+        fc = (
+            f"[0:v]split=2[bg][fg];"
+            f"[bg]scale={w}:{h}:force_original_aspect_ratio=increase,crop={w}:{h},boxblur=24:4[bgb];"
+            f"[fg]scale={w}:-2:flags=lanczos[fgs];"
+            f"[bgb][fgs]overlay=(W-w)/2:(H-h)/2,setsar=1[vout]"
+        )
+        filter_args = ["-filter_complex", fc, "-map", "[vout]", "-map", "0:a:0?"]
+
+    cmd = [
+        ffmpeg_bin, "-y", "-v", "error",
+        "-ss", f"{start_sec:.3f}",
+        "-i", str(src),
+        "-t", f"{dur:.3f}",
+        *filter_args,
+        "-c:v", "libx264", "-preset", "veryfast", "-crf", "20", "-pix_fmt", "yuv420p",
+        "-c:a", "aac", "-b:a", "160k",
+        "-movflags", "+faststart",
+        out_path,
+    ]
+    res = subprocess.run(cmd, capture_output=True, text=True, timeout=180, **_no_window_kwargs())
+    if res.returncode != 0 or not os.path.isfile(out_path):
+        raise RuntimeError(res.stderr.strip() or "Vertical 9:16 export failed")
+    return out_path

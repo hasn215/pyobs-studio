@@ -126,6 +126,8 @@ class SceneCompositor:
         self._frame_count: int = 0
         self._fps_window_start: float = time.perf_counter()
         self._fps_window_frames: int = 0
+        # Zero-CPU static-frame cache: scene_id -> (sig, strong_frame_refs, cached_canvas)
+        self._scene_cache: Dict[str, Tuple[Any, List[np.ndarray], np.ndarray]] = {}
 
     def add_program_callback(self, cb: Callable[[np.ndarray, float], None]) -> None:
         with self._lock:
@@ -142,6 +144,7 @@ class SceneCompositor:
             self.close_all_sources()
             self.project = project
             self._in_transition = False
+            self._scene_cache.clear()
 
     def _get_or_create_backend(self, src: SourceConfig) -> BaseSource:
         backend = self._backends.get(src.id)
@@ -170,19 +173,30 @@ class SceneCompositor:
             for backend in self._backends.values():
                 backend.close()
             self._backends.clear()
+            self._scene_cache.clear()
+
+    @staticmethod
+    def _filters_signature(filters: List[Any]) -> Tuple[Any, ...]:
+        if not filters:
+            return ()
+        return tuple(
+            (f.filter_type, f.enabled, tuple(sorted((k, repr(v)) for k, v in f.params.items())))
+            for f in filters
+            if f.enabled
+        )
 
     def render_scene(self, scene: Optional[SceneConfig]) -> np.ndarray:
-        """Render a single SceneConfig into a BGR uint8 canvas."""
+        """Render a single SceneConfig into a BGR uint8 canvas (zero-CPU cache when static)."""
         with self._lock:
             cw = max(64, int(self.project.video.canvas_width))
             ch = max(64, int(self.project.video.canvas_height))
             if scene is None:
                 return np.zeros((ch, cw, 3), dtype=np.uint8)
 
-            canvas: Optional[np.ndarray] = None
-            canvas_borrowed = False
+            fetched: List[Tuple[SourceConfig, int, int, np.ndarray]] = []
+            sig_parts: List[Any] = [cw, ch]
+            frame_refs: List[np.ndarray] = []
 
-            # Sources stored bottom-to-top (index 0 = background, -1 = foreground)
             for src in list(scene.sources):
                 if not src.visible or src.opacity <= 0.001:
                     continue
@@ -192,6 +206,31 @@ class SceneCompositor:
                 frame = backend.get_frame(tw, th)
                 if frame is None or frame.size == 0:
                     continue
+                fetched.append((src, tw, th, frame))
+                frame_refs.append(frame)
+                sig_parts.append((
+                    src.id,
+                    id(frame),
+                    getattr(backend, "_frame_seq", 0),
+                    round(src.x, 1),
+                    round(src.y, 1),
+                    tw,
+                    th,
+                    round(src.rotation, 2),
+                    round(src.opacity, 3),
+                    self._filters_signature(src.filters),
+                ))
+
+            sig = tuple(sig_parts)
+            cached = self._scene_cache.get(scene.id)
+            if cached is not None and cached[0] == sig:
+                return cached[2]
+
+            canvas: Optional[np.ndarray] = None
+            canvas_borrowed = False
+
+            # Sources stored bottom-to-top (index 0 = background, -1 = foreground)
+            for src, tw, th, frame in fetched:
                 if src.filters:
                     frame = apply_filters(frame, src.filters)
                     if frame.size == 0:
@@ -229,7 +268,8 @@ class SceneCompositor:
                 alpha_blit(canvas, rot_frame, px, py, opacity=src.opacity)
 
             if canvas is None:
-                return np.zeros((ch, cw, 3), dtype=np.uint8)
+                canvas = np.zeros((ch, cw, 3), dtype=np.uint8)
+            self._scene_cache[scene.id] = (sig, frame_refs, canvas)
             return canvas
 
     def trigger_transition(

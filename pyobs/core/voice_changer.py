@@ -13,9 +13,10 @@ from pyobs.models import VoiceChangerConfig
 # (preset_id, display_name, emoji, short_desc, default_pitch_semitones)
 VOICE_PRESETS: List[Tuple[str, str, str, str, float]] = [
     ("normal", "Normal (Bypass)", "🎙", "Clean natural voice", 0.0),
-    ("woman", "Woman / Female", "👩", "Natural Male -> Female pitch + vocal formant shift", 4.8),
-    ("man", "Man / Deep Male", "👨", "Natural Female -> Male pitch + chest warmth", -4.5),
-    ("anime_girl", "Young Girl / Anime", "🎀", "Bright high-formant youthful character voice", 6.5),
+    ("woman", "Woman / Female", "👩", "STFT formant-shifted natural Male -> Female voice", 4.6),
+    ("man", "Man / Deep Male", "👨", "STFT formant-shifted natural Female -> Male voice", -4.4),
+    ("autotune", "Auto-Tune Vocal", "🎵", "Chromatic pitch-snap studio vocal correction", 0.0),
+    ("anime_girl", "Young Girl / Anime", "🎀", "Bright high-formant youthful character voice", 6.2),
     ("narrator", "Movie Narrator", "🎬", "Warm baritone chest resonance + broadcast polish", -2.2),
     ("gigachad", "Gigachad Bass", "💪", "Ultra-deep booming masculine bass presence", -6.2),
     ("studio_host", "Studio Radio Host", "📻", "Warm broadcast EQ + punchy compressor", 0.0),
@@ -26,7 +27,7 @@ VOICE_PRESETS: List[Tuple[str, str, str, str, float]] = [
     ("dark_lord", "Dark Lord Helmet", "🪖", "Deep metallic helmet + ominous resonance", -4.8),
     ("giant_ogre", "Giant / Ogre", "🧌", "Massive booming sub-octave monster voice", -8.0),
     ("ghost", "Spooky Ghost", "👻", "Haunting ethereal long-tail cathedral whisper", 1.5),
-    ("baby", "Tiny / Baby Voice", "👶", "Cute high-pitched tiny vocal tract", 8.5),
+    ("baby", "Tiny / Baby Voice", "👶", "Cute high-pitched tiny vocal tract", 8.0),
     ("old_man", "Wise Elder", "👴", "Trembling warm vibrato elder voice", -1.5),
     ("underwater", "Underwater", "🌊", "Submerged bubbly low-pass modulation", -1.0),
     ("chipmunk", "Chipmunk / Helium", "🐿", "High-pitched energetic cartoon voice", 7.0),
@@ -182,14 +183,157 @@ class _PitchShifter:
         return (s1 * g1 + s2 * g2).astype(np.float32)
 
 
+class _SpectralFormantShifter:
+    """Real-time STFT overlap-add phase vocoder with independent cepstral vocal-tract formant shifting.
+
+    Separates fine harmonic excitation from the smooth vocal-tract spectral envelope via real
+    cepstrum liftering, shifts pitch with phase-coherent phase-vocoder accumulation, and warps
+    vocal formants independently — producing clean, natural Male<->Female & Auto-Tune voices.
+    """
+
+    def __init__(self, sample_rate: int = 48000, n_fft: int = 1024, hop: int = 256):
+        self.sr = int(sample_rate)
+        self.n_fft = int(n_fft)
+        self.hop = int(hop)
+        self.bins = self.n_fft // 2 + 1
+        self._win = np.hanning(self.n_fft).astype(np.float32)
+        # Constant-overlap-add normalization gain for 75% Hann overlap
+        self._ola_scale = float(1.0 / np.sum(self._win[:: self.hop] ** 2))
+        self._in_buf = np.zeros(self.n_fft, dtype=np.float32)
+        self._out_ola = np.zeros(self.n_fft + self.hop * 4, dtype=np.float32)
+        self._out_ready = np.zeros(0, dtype=np.float32)
+        self._in_queue = np.zeros(0, dtype=np.float32)
+
+        self._prev_phase = np.zeros(self.bins, dtype=np.float64)
+        self._sum_phase = np.zeros(self.bins, dtype=np.float64)
+        self._bin_idx = np.arange(self.bins, dtype=np.float64)
+        self._omega = 2.0 * np.pi * self._bin_idx * (self.hop / float(self.n_fft))
+        self._cep_cutoff = max(16, int(round(self.sr / 1800.0)))
+        self._last_auto_st: float = 0.0
+
+    def reset(self) -> None:
+        self._in_buf.fill(0.0)
+        self._out_ola.fill(0.0)
+        self._out_ready = np.zeros(0, dtype=np.float32)
+        self._in_queue = np.zeros(0, dtype=np.float32)
+        self._prev_phase.fill(0.0)
+        self._sum_phase.fill(0.0)
+        self._last_auto_st = 0.0
+
+    def _estimate_f0_hz(self, frame: np.ndarray) -> float:
+        """Fast autocorrelation pitch tracker in human vocal range [75 Hz, 480 Hz]."""
+        energy = float(np.dot(frame, frame))
+        if energy < 1e-4:
+            return 0.0
+        spec = np.fft.rfft(frame, n=self.n_fft * 2)
+        ac = np.fft.irfft(spec * np.conj(spec))[: self.n_fft]
+        min_lag = max(2, int(self.sr / 480.0))
+        max_lag = min(self.n_fft - 2, int(self.sr / 75.0))
+        if max_lag <= min_lag:
+            return 0.0
+        seg = ac[min_lag:max_lag]
+        idx = int(np.argmax(seg))
+        if float(seg[idx]) < 0.32 * float(ac[0]):
+            return 0.0
+        lag = float(min_lag + idx)
+        return self.sr / lag
+
+    def _process_frame(self, frame: np.ndarray, pitch_ratio: float, formant_ratio: float) -> np.ndarray:
+        windowed = frame * self._win
+        spec = np.fft.rfft(windowed)
+        mag = np.abs(spec).astype(np.float64)
+        phase = np.angle(spec).astype(np.float64)
+
+        # Phase-vocoder instantaneous frequency deviation
+        dp = phase - self._prev_phase - self._omega
+        self._prev_phase = phase
+        dp -= 2.0 * np.pi * np.round(dp / (2.0 * np.pi))
+        true_freq = self._omega + dp
+
+        # Cepstral spectral envelope separation (vocal-tract formants vs glottal harmonics)
+        log_mag = np.log(mag + 1e-7)
+        cep = np.fft.irfft(log_mag, n=self.n_fft)
+        c = self._cep_cutoff
+        lifter = np.zeros_like(cep)
+        lifter[0] = 1.0
+        lifter[1:c] = 1.0
+        lifter[-c + 1 :] = 1.0
+        env = np.exp(np.clip(np.fft.rfft(cep * lifter).real, -14.0, 14.0))
+        fine = mag / (env + 1e-7)
+
+        # Independent harmonic pitch shift + independent vocal-tract formant warp
+        src_p = self._bin_idx / max(0.45, min(2.4, pitch_ratio))
+        fine_shifted = np.interp(src_p, self._bin_idx, fine, left=0.0, right=0.0)
+        freq_shifted = np.interp(src_p, self._bin_idx, true_freq, left=0.0, right=0.0) * pitch_ratio
+
+        src_f = self._bin_idx / max(0.55, min(1.85, formant_ratio))
+        env_warped = np.interp(src_f, self._bin_idx, env, left=env[0], right=0.0)
+
+        out_mag = fine_shifted * env_warped
+        self._sum_phase = (self._sum_phase + freq_shifted) % (2.0 * np.pi)
+        out_spec = out_mag * np.exp(1j * self._sum_phase)
+        synth = np.fft.irfft(out_spec, n=self.n_fft).astype(np.float32)
+        return synth * self._win * self._ola_scale
+
+    def process_mono(
+        self,
+        x: np.ndarray,
+        semitones: float,
+        formant_ratio: float = 1.0,
+        autotune: bool = False,
+    ) -> np.ndarray:
+        n = len(x)
+        if n == 0:
+            return x
+        if (not autotune) and abs(semitones) < 0.05 and abs(formant_ratio - 1.0) < 0.01:
+            return x
+
+        self._in_queue = np.concatenate([self._in_queue, x.astype(np.float32)])
+        produced: List[np.ndarray] = []
+
+        while len(self._in_queue) >= self.hop:
+            chunk = self._in_queue[: self.hop]
+            self._in_queue = self._in_queue[self.hop :]
+            self._in_buf = np.concatenate([self._in_buf[self.hop :], chunk])
+
+            st = float(semitones)
+            if autotune:
+                f0 = self._estimate_f0_hz(self._in_buf)
+                if f0 > 0.0:
+                    midi = 69.0 + 12.0 * math.log2(f0 / 440.0)
+                    target_midi = round(midi)
+                    corr = max(-2.0, min(2.0, target_midi - midi))
+                    self._last_auto_st += (corr - self._last_auto_st) * 0.65
+                st = max(-12.0, min(12.0, st + self._last_auto_st))
+
+            p_ratio = 2.0 ** (st / 12.0)
+            y_frame = self._process_frame(self._in_buf, p_ratio, formant_ratio)
+            self._out_ola[: self.n_fft] += y_frame
+            produced.append(self._out_ola[: self.hop].copy())
+            self._out_ola = np.concatenate([self._out_ola[self.hop :], np.zeros(self.hop, dtype=np.float32)])
+
+        if produced:
+            self._out_ready = np.concatenate([self._out_ready, *produced])
+
+        if len(self._out_ready) >= n:
+            out = self._out_ready[:n]
+            self._out_ready = self._out_ready[n:]
+            return out
+        pad = np.zeros(n - len(self._out_ready), dtype=np.float32)
+        out = np.concatenate([pad, self._out_ready])
+        self._out_ready = np.zeros(0, dtype=np.float32)
+        return out
+
+
 class VoiceChangerProcessor:
-    """Applies click-free real-time voice effects with vocal-tract formant shaping to stereo float32 PCM blocks."""
+    """Applies click-free real-time voice effects with STFT formant shifting to stereo float32 PCM blocks."""
 
     def __init__(self, sample_rate: int = 48000):
         self.sr = sample_rate
         self._shifter_main = _PitchShifter(sample_rate, window_ms=32.0)
         self._shifter_sub = _PitchShifter(sample_rate, window_ms=50.0)
         self._shifter_hi = _PitchShifter(sample_rate, window_ms=26.0)
+        self._formant_shifter = _SpectralFormantShifter(sample_rate, n_fft=1024, hop=256)
         self._ring_phase: float = 0.0
         self._alien_phase: float = 0.0
         self._alien_lfo_phase: float = 0.0
@@ -250,6 +394,7 @@ class VoiceChangerProcessor:
             self._flt_low.reset()
             self._flt_mid.reset()
             self._flt_high.reset()
+            self._formant_shifter.reset()
             self._stereo_tail.fill(0.0)
 
         base_pitch = VOICE_PRESET_MAP.get(preset, ("normal", "", "", "", 0.0))[4]
@@ -258,38 +403,42 @@ class VoiceChangerProcessor:
         out = mono
 
         if preset == "woman":
-            # Natural Male -> Female: clean short-window pitch shift + attenuate male chest resonance + lift F2/F3 vocal formants
-            out = self._shifter_hi.process_mono(out, total_pitch)
-            self._flt_hp.configure("highpass", 165.0, 0.707)
-            self._flt_low.configure("peaking", 230.0, 1.0, -5.0)
-            self._flt_mid.configure("peaking", 1950.0, 1.2, 4.2)
-            self._flt_high.configure("highshelf", 5200.0, 0.7, 3.8)
-            out = self._flt_high.process(self._flt_mid.process(self._flt_low.process(self._flt_hp.process(out))))
+            # STFT Phase-Vocoder + independent upward vocal-tract formant warp (1.18x shorter tract!)
+            out = self._formant_shifter.process_mono(out, total_pitch, formant_ratio=1.18)
+            self._flt_hp.configure("highpass", 150.0, 0.707)
+            self._flt_low.configure("peaking", 220.0, 1.0, -3.5)
+            self._flt_high.configure("highshelf", 5600.0, 0.7, 3.0)
+            out = self._flt_high.process(self._flt_low.process(self._flt_hp.process(out)))
             out = np.tanh(out * 1.15) * 0.92
 
         elif preset == "man":
-            # Natural Female -> Male: smooth downward pitch shift + warm chest resonance + soften shrill upper formants
-            out = self._shifter_main.process_mono(out, total_pitch)
+            # STFT Phase-Vocoder + independent downward vocal-tract formant warp (0.85x longer tract!)
+            out = self._formant_shifter.process_mono(out, total_pitch, formant_ratio=0.85)
             self._flt_hp.configure("highpass", 65.0, 0.707)
-            self._flt_low.configure("lowshelf", 190.0, 0.75, 5.2)
-            self._flt_mid.configure("peaking", 2800.0, 1.1, -3.5)
-            self._flt_lp.configure("lowpass", 7800.0, 0.707)
-            out = self._flt_lp.process(self._flt_mid.process(self._flt_low.process(self._flt_hp.process(out))))
-            out = np.tanh(out * 1.22) * 0.92
+            self._flt_low.configure("lowshelf", 180.0, 0.75, 4.2)
+            self._flt_lp.configure("lowpass", 8200.0, 0.707)
+            out = self._flt_lp.process(self._flt_low.process(self._flt_hp.process(out)))
+            out = np.tanh(out * 1.2) * 0.92
+
+        elif preset == "autotune":
+            # Chromatic pitch-snap vocal correction + studio air presence
+            out = self._formant_shifter.process_mono(out, total_pitch, formant_ratio=1.0, autotune=True)
+            self._flt_hp.configure("highpass", 85.0, 0.707)
+            self._flt_high.configure("highshelf", 4800.0, 0.7, 2.8)
+            out = self._flt_high.process(self._flt_hp.process(out))
+            out = np.tanh(out * 1.25) * 0.9
 
         elif preset == "anime_girl":
-            out = self._shifter_hi.process_mono(out, total_pitch)
-            self._flt_hp.configure("highpass", 210.0, 0.75)
-            self._flt_low.configure("peaking", 260.0, 1.0, -6.0)
-            self._flt_mid.configure("peaking", 2400.0, 1.3, 5.0)
-            self._flt_high.configure("highshelf", 5800.0, 0.7, 4.5)
-            out = self._flt_high.process(self._flt_mid.process(self._flt_low.process(self._flt_hp.process(out))))
-            out = np.tanh(out * 1.18) * 0.9
+            out = self._formant_shifter.process_mono(out, total_pitch, formant_ratio=1.28)
+            self._flt_hp.configure("highpass", 190.0, 0.75)
+            self._flt_high.configure("highshelf", 5800.0, 0.7, 3.5)
+            out = self._flt_high.process(self._flt_hp.process(out))
+            out = np.tanh(out * 1.15) * 0.92
 
         elif preset == "narrator":
-            out = self._shifter_main.process_mono(out, total_pitch)
+            out = self._formant_shifter.process_mono(out, total_pitch, formant_ratio=0.91)
             self._flt_hp.configure("highpass", 60.0, 0.707)
-            self._flt_low.configure("lowshelf", 155.0, 0.7, 5.0)
+            self._flt_low.configure("lowshelf", 155.0, 0.7, 4.5)
             self._flt_mid.configure("peaking", 3600.0, 1.1, 2.8)
             out = self._flt_mid.process(self._flt_low.process(self._flt_hp.process(out)))
             out = np.tanh(out * 1.5) * 0.85

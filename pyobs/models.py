@@ -400,10 +400,11 @@ class VoiceChangerConfig:
     """Real-time voice changer settings with ready-to-use voice presets."""
 
     enabled: bool = False
-    preset: str = "normal"              # normal | deep_titan | chipmunk | robot | radio | megaphone | demon | alien | cave | retro_8bit | telephone | studio_host
+    preset: str = "normal"
     pitch_semitones: float = 0.0        # -12..+12 manual trim
     mix: float = 1.0                    # 0.0..1.0 dry/wet
     hear_myself: bool = False           # live audio monitor playback
+    push_to_talk: bool = False          # only apply FX while PTT/toggle active
 
     def to_dict(self) -> Dict[str, Any]:
         return asdict(self)
@@ -416,6 +417,7 @@ class VoiceChangerConfig:
             pitch_semitones=float(data.get("pitch_semitones", 0.0)),
             mix=float(data.get("mix", 1.0)),
             hear_myself=bool(data.get("hear_myself", False)),
+            push_to_talk=bool(data.get("push_to_talk", False)),
         )
 
 
@@ -468,6 +470,7 @@ class SoundPadConfig:
     volume: float = 0.85
     category: str = "Hype"
     emoji: str = "🔊"
+    hotkey: str = ""                    # optional global hotkey (e.g. "Ctrl+Alt+1")
 
     def to_dict(self) -> Dict[str, Any]:
         return asdict(self)
@@ -483,6 +486,7 @@ class SoundPadConfig:
             volume=float(data.get("volume", 0.85)),
             category=str(data.get("category", "Custom" if data.get("file_path") else "Hype")),
             emoji=str(data.get("emoji", "🔊")),
+            hotkey=str(data.get("hotkey", "")),
         )
 
 
@@ -580,6 +584,8 @@ class RecordingSettings:
     notification_sounds: bool = True
     start_with_windows: bool = False
     high_priority: bool = True
+    auto_replay_on_game: bool = False
+    show_floating_toast: bool = True
 
     def to_dict(self) -> Dict[str, Any]:
         return asdict(self)
@@ -607,6 +613,8 @@ class RecordingSettings:
             notification_sounds=bool(data.get("notification_sounds", True)),
             start_with_windows=bool(data.get("start_with_windows", False)),
             high_priority=bool(data.get("high_priority", True)),
+            auto_replay_on_game=bool(data.get("auto_replay_on_game", False)),
+            show_floating_toast=bool(data.get("show_floating_toast", True)),
         )
 
 

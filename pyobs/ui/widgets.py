@@ -122,15 +122,21 @@ class DualRangeSlider(QWidget):
         self._end = self._duration
         self._playhead = 0.0
         self._accent = QColor(accent_hex)
+        self._markers: list[float] = []
         self._dragging: Optional[str] = None    # "start" | "end" | "playhead"
         self.setFixedHeight(36)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
+
+    def set_markers(self, markers_sec: list[float]) -> None:
+        self._markers = [float(m) for m in markers_sec if 0.0 <= float(m) <= self._duration]
+        self.update()
 
     def set_duration(self, duration_sec: float) -> None:
         self._duration = max(0.5, float(duration_sec))
         self._start = 0.0
         self._end = self._duration
         self._playhead = 0.0
+        self._markers = []
         self.update()
 
     def set_range(self, start_sec: float, end_sec: float) -> None:
@@ -177,6 +183,13 @@ class DualRangeSlider(QWidget):
         x2 = self._sec_to_x(self._end)
         p.setBrush(self._accent)
         p.drawRoundedRect(QRectF(x1, cy - 3, max(2.0, x2 - x1), 6), 3, 3)
+
+        # Audio-spike hype moment markers (bright gold ticks above the rail)
+        if self._markers:
+            p.setBrush(QColor("#facc15"))
+            for m_sec in self._markers:
+                mx = self._sec_to_x(m_sec)
+                p.drawRoundedRect(QRectF(mx - 2.0, 2.0, 4.0, 8.0), 2, 2)
 
         # Playhead indicator
         xp = self._sec_to_x(self._playhead)

@@ -118,6 +118,26 @@ class RecordingQualityPage(QWidget):
             lambda _: (setattr(self.project.recording, "replay_storage", str(self.rep_storage.currentData())), self.settings_changed.emit())
         )
         rep_card.add_row("Keep replay in", self.rep_storage)
+
+        self.auto_replay_toggle = ToggleSwitch(bool(getattr(project.recording, "auto_replay_on_game", False)))
+        self.auto_replay_toggle.toggled.connect(
+            lambda v: (setattr(self.project.recording, "auto_replay_on_game", bool(v)), self.settings_changed.emit())
+        )
+        rep_card.add_row(
+            "Auto-Replay when a game launches",
+            self.auto_replay_toggle,
+            "Starts Instant Replay automatically when a game opens and idles on Desktop (Medal.tv style)",
+        )
+
+        self.toast_toggle = ToggleSwitch(bool(getattr(project.recording, "show_floating_toast", True)))
+        self.toast_toggle.toggled.connect(
+            lambda v: (setattr(self.project.recording, "show_floating_toast", bool(v)), self.settings_changed.emit())
+        )
+        rep_card.add_row(
+            "Floating corner HUD toast",
+            self.toast_toggle,
+            "Click-through corner notifications for Replay Saved, Discord Copy & global hotkeys",
+        )
         lay.addWidget(rep_card)
 
         # Card 2: Display
@@ -256,6 +276,14 @@ class RecordingQualityPage(QWidget):
             self.rep_storage.blockSignals(True)
             self.rep_storage.setCurrentIndex(si)
             self.rep_storage.blockSignals(False)
+
+        self.auto_replay_toggle.blockSignals(True)
+        self.auto_replay_toggle.setChecked(bool(getattr(rec, "auto_replay_on_game", False)))
+        self.auto_replay_toggle.blockSignals(False)
+
+        self.toast_toggle.blockSignals(True)
+        self.toast_toggle.setChecked(bool(getattr(rec, "show_floating_toast", True)))
+        self.toast_toggle.blockSignals(False)
 
         first_screen = next(self._iter_screen_sources(), None)
         if first_screen is not None:

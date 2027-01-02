@@ -205,9 +205,10 @@ class _SourceRowWidget(QWidget):
 
 
 class MainWindow(QMainWindow):
-    """Calm, user-friendly Crust-inspired Studio One v3.0 main window."""
+    """Calm, user-friendly Studio One main window."""
 
     _remote_action_sig = pyqtSignal(str, dict)
+    _global_hotkey_sig = pyqtSignal(str)
 
     def __init__(self, project: Optional[StudioProject] = None, auto_start_engines: bool = True):
         super().__init__()
@@ -240,6 +241,15 @@ class MainWindow(QMainWindow):
         self._tray: Optional[QSystemTrayIcon] = None
         self._bg_workers: List[_BgTaskWorker] = []
         self._pending_update = None
+        self._auto_replay_started_by_watcher: bool = False
+        self._last_detected_game: str = ""
+
+        from pyobs.core.global_hotkeys import GlobalHotkeyManager
+        from pyobs.ui.toast import FloatingToastOverlay
+
+        self._toast = FloatingToastOverlay()
+        self._global_hotkey_sig.connect(self._on_global_hotkey)
+        self._global_hotkeys = GlobalHotkeyManager(lambda action_id: self._global_hotkey_sig.emit(action_id))
 
         self._proc_monitor = psutil.Process(os.getpid())
         self._proc_monitor.cpu_percent(interval=None)
@@ -259,10 +269,14 @@ class MainWindow(QMainWindow):
         self._apply_studio_mode_layout()
         self._update_voice_pill()
 
+        self._game_watch_timer = QTimer(self)
+        self._game_watch_timer.timeout.connect(self._poll_auto_game_replay)
+
         if auto_start_engines:
             self.compositor.start()
             self.mixer.start()
             QTimer.singleShot(3000, self._check_for_updates_silent)
+            self._game_watch_timer.start(3000)
 
         self._ui_timer = QTimer(self)
         self._ui_timer.timeout.connect(self._on_ui_tick)
@@ -398,6 +412,7 @@ class MainWindow(QMainWindow):
         self.voice_panel = self.audio_voice_page.voice_panel
         self.audio_mixer_widget = self.audio_voice_page.mixer_widget
         self.soundboard_panel = self.audio_voice_page.soundboard_panel
+        self.soundboard_panel.hotkeys_changed.connect(self._bind_hotkeys)
         self.pages.addWidget(self.audio_voice_page)
 
         self.recording_page = RecordingQualityPage(self.project)
@@ -852,24 +867,103 @@ class MainWindow(QMainWindow):
 
         hk = self.project.hotkeys
         bindings = [
-            (hk.toggle_recording, self.toggle_recording),
-            (hk.toggle_streaming, self.toggle_streaming),
-            (hk.toggle_studio_mode, lambda: self.set_studio_mode(not self.project.studio_mode)),
-            (hk.trigger_transition, self.trigger_studio_transition),
-            (hk.mute_all, self.audio_mixer_widget.toggle_mute_all),
-            (hk.save_replay, self.handle_replay_button),
-            (hk.take_snapshot, self.take_snapshot),
-            (hk.copy_for_discord, self.copy_last_clip_for_discord),
-            (hk.toggle_voice_changer, self.toggle_voice_changer),
-            ("Ctrl+Z", self.undo),
-            ("Ctrl+Y", self.redo),
-            ("Ctrl+S", self._save_project_now),
+            ("toggle_recording", hk.toggle_recording, self.toggle_recording),
+            ("toggle_streaming", hk.toggle_streaming, self.toggle_streaming),
+            ("toggle_studio_mode", hk.toggle_studio_mode, lambda: self.set_studio_mode(not self.project.studio_mode)),
+            ("trigger_transition", hk.trigger_transition, self.trigger_studio_transition),
+            ("mute_all", hk.mute_all, self.audio_mixer_widget.toggle_mute_all),
+            ("save_replay", hk.save_replay, self.handle_replay_button),
+            ("take_snapshot", hk.take_snapshot, self.take_snapshot),
+            ("copy_for_discord", hk.copy_for_discord, self.copy_last_clip_for_discord),
+            ("toggle_voice_changer", hk.toggle_voice_changer, self.toggle_voice_changer),
         ]
-        for seq_str, slot in bindings:
+        global_map: Dict[str, str] = {}
+        for action_id, seq_str, slot in bindings:
             if seq_str:
                 sc = QShortcut(QKeySequence(seq_str), self)
                 sc.activated.connect(slot)
                 self._shortcuts.append(sc)
+                global_map[action_id] = seq_str
+
+        # Local-only editor shortcuts
+        for seq_str, slot in (("Ctrl+Z", self.undo), ("Ctrl+Y", self.redo), ("Ctrl+S", self._save_project_now)):
+            sc = QShortcut(QKeySequence(seq_str), self)
+            sc.activated.connect(slot)
+            self._shortcuts.append(sc)
+
+        # Per-pad Soundboard hotkeys (both in-app and OS-level global!)
+        for pad in self.project.soundboard:
+            phk = (getattr(pad, "hotkey", "") or "").strip()
+            if phk:
+                act_id = f"pad:{pad.id}"
+                global_map[act_id] = phk
+                sc = QShortcut(QKeySequence(phk), self)
+                sc.activated.connect(lambda p=pad: self._trigger_soundpad_with_toast(p))
+                self._shortcuts.append(sc)
+
+        self._global_hotkeys.set_bindings(global_map)
+
+    def _show_toast(self, message: str, accent_color: str = "#f97316") -> None:
+        if not bool(getattr(self.project.recording, "show_floating_toast", True)):
+            return
+        if os.environ.get("QT_QPA_PLATFORM", "").lower() == "offscreen":
+            return
+        try:
+            self._toast.show_toast(message, accent_color=accent_color)
+        except Exception:
+            pass
+
+    def _trigger_soundpad_with_toast(self, pad) -> None:
+        self.mixer.trigger_soundpad(pad)
+        icon = getattr(pad, "emoji", "") or "🔊"
+        self._set_status(f"Soundboard: {icon} {pad.name}")
+        self._show_toast(f"{icon}  {pad.name}", accent_color=getattr(pad, "color", "#f97316"))
+
+    def _on_global_hotkey(self, action_id: str) -> None:
+        if action_id.startswith("pad:"):
+            pid = action_id[4:]
+            pad = next((p for p in self.project.soundboard if p.id == pid), None)
+            if pad is not None:
+                self._trigger_soundpad_with_toast(pad)
+            return
+
+        dispatch = {
+            "toggle_recording": (self.toggle_recording, "⏺  Recording toggled", "#f97316"),
+            "toggle_streaming": (self.toggle_streaming, "📡  Stream toggled", "#ef4444"),
+            "toggle_studio_mode": (lambda: self.set_studio_mode(not self.project.studio_mode), "⊞  Dual Stage toggled", "#38bdf8"),
+            "trigger_transition": (self.trigger_studio_transition, "⇄  Scene Transition", "#38bdf8"),
+            "mute_all": (self.audio_mixer_widget.toggle_mute_all, "🔇  Audio Mute toggled", "#eab308"),
+            "save_replay": (self.handle_replay_button, "⏪  Replay triggered!", "#a855f7"),
+            "take_snapshot": (self.take_snapshot, "📸  Screenshot saved!", "#22c55e"),
+            "copy_for_discord": (self.copy_last_clip_for_discord, "📋  Copying clip for Discord...", "#5865f2"),
+            "toggle_voice_changer": (self.toggle_voice_changer, "🎙  Voice Changer toggled", "#ec4899"),
+        }
+        entry = dispatch.get(action_id)
+        if entry is not None:
+            fn, toast_msg, color = entry
+            fn()
+            self._show_toast(toast_msg, accent_color=color)
+
+    def _poll_auto_game_replay(self) -> None:
+        if not bool(getattr(self.project.recording, "auto_replay_on_game", False)):
+            return
+        from pyobs.core.clips import detect_active_game
+
+        game = detect_active_game()
+        if game:
+            if not self.replay_buffer.is_active:
+                self.replay_buffer.duration_sec = self.project.recording.replay_buffer_seconds
+                self.replay_buffer.start(self.project.video)
+                self._auto_replay_started_by_watcher = True
+                self._last_detected_game = game
+                self._update_output_buttons()
+                self._set_status(f"Auto-Replay ON for {game}")
+                self._show_toast(f"🎮  {game} detected — Replay Buffer ON", accent_color="#22c55e")
+        elif self._auto_replay_started_by_watcher and self.replay_buffer.is_active:
+            self.replay_buffer.stop()
+            self._auto_replay_started_by_watcher = False
+            self._update_output_buttons()
+            self._set_status(f"Auto-Replay paused ({self._last_detected_game or 'Game'} closed)")
 
     def _push_undo_state(self) -> None:
         snap = {
@@ -1951,6 +2045,12 @@ class MainWindow(QMainWindow):
 
     def closeEvent(self, event) -> None:
         self._ui_timer.stop()
+        self._game_watch_timer.stop()
+        self._global_hotkeys.stop()
+        try:
+            self._toast.close()
+        except Exception:
+            pass
         try:
             save_project(self.project)
         except Exception:

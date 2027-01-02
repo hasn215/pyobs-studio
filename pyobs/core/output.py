@@ -182,6 +182,7 @@ class FFmpegOutputPipeline:
         keyframe_interval_sec: int = 2,
         crf: Optional[int] = None,
         realtime_pace: bool = True,
+        audio_track_titles: Optional[List[str]] = None,
     ):
         self.mode = mode
         self.target = target
@@ -198,22 +199,26 @@ class FFmpegOutputPipeline:
         self.keyframe_interval_sec = max(1, int(keyframe_interval_sec))
         self.crf = crf
         self.realtime_pace = bool(realtime_pace)
+        self.audio_track_titles: List[str] = list(audio_track_titles) if audio_track_titles else ["Full Mix"]
 
         self._proc: Optional[subprocess.Popen] = None
         self._video_queue: queue.Queue[Optional[np.ndarray]] = queue.Queue(maxsize=60)
-        self._audio_queue: queue.Queue[Optional[bytes]] = queue.Queue(maxsize=160)
+        self._audio_queues: List[queue.Queue[Optional[bytes]]] = [
+            queue.Queue(maxsize=160) for _ in self.audio_track_titles
+        ]
+        self._audio_queue = self._audio_queues[0]
         self._latest_frame_lock = threading.Lock()
         self._latest_frame_arr: Optional[np.ndarray] = None
         self._stop_video_event = threading.Event()
         self._video_thread: Optional[threading.Thread] = None
-        self._audio_thread: Optional[threading.Thread] = None
+        self._audio_threads: List[threading.Thread] = []
         self._stderr_thread: Optional[threading.Thread] = None
         self._stderr_tail: Deque[str] = deque(maxlen=25)
 
-        self._audio_r_fd: Optional[int] = None
-        self._audio_w_fd: Optional[int] = None
-        self._audio_tcp_server: Optional[socket.socket] = None
-        self._audio_tcp_conn: Optional[socket.socket] = None
+        self._audio_r_fds: List[Optional[int]] = [None] * len(self.audio_track_titles)
+        self._audio_w_fds: List[Optional[int]] = [None] * len(self.audio_track_titles)
+        self._audio_tcp_servers: List[Optional[socket.socket]] = [None] * len(self.audio_track_titles)
+        self._audio_tcp_conns: List[Optional[socket.socket]] = [None] * len(self.audio_track_titles)
 
         self._running = False
         self._paused = False
@@ -233,24 +238,29 @@ class FFmpegOutputPipeline:
             parent = os.path.dirname(os.path.abspath(self.target))
             os.makedirs(parent, exist_ok=True)
 
-        pass_fds: tuple[int, ...] = ()
-        if os.name != "nt":
-            r_fd, w_fd = os.pipe()
-            self._audio_r_fd = r_fd
-            self._audio_w_fd = w_fd
-            audio_input_uri = f"pipe:{r_fd}"
-            pass_fds = (r_fd,)
-        else:
-            srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-            if hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
-                srv.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
-            srv.bind(("127.0.0.1", 0))
-            port = srv.getsockname()[1]
-            srv.listen(1)
-            srv.settimeout(5.0)
-            self._audio_tcp_server = srv
-            audio_input_uri = f"tcp://127.0.0.1:{port}"
+        n_tracks = len(self.audio_track_titles)
+        pass_fds_list: List[int] = []
+        audio_uris: List[str] = []
 
+        for idx in range(n_tracks):
+            if os.name != "nt":
+                r_fd, w_fd = os.pipe()
+                self._audio_r_fds[idx] = r_fd
+                self._audio_w_fds[idx] = w_fd
+                audio_uris.append(f"pipe:{r_fd}")
+                pass_fds_list.append(r_fd)
+            else:
+                srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+                if hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
+                    srv.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+                srv.bind(("127.0.0.1", 0))
+                port = srv.getsockname()[1]
+                srv.listen(1)
+                srv.settimeout(5.0)
+                self._audio_tcp_servers[idx] = srv
+                audio_uris.append(f"tcp://127.0.0.1:{port}")
+
+        pass_fds = tuple(pass_fds_list)
         gop = max(self.fps, self.fps * self.keyframe_interval_sec)
 
         cmd: List[str] = [
@@ -264,14 +274,22 @@ class FFmpegOutputPipeline:
             "-video_size", f"{self.width}x{self.height}",
             "-framerate", str(self.fps),
             "-i", "pipe:0",
-            "-thread_queue_size", "512",
-            "-f", "s16le",
-            "-ar", str(self.sample_rate),
-            "-ac", str(self.audio_channels),
-            "-i", audio_input_uri,
-            "-map", "0:v:0",
-            "-map", "1:a:0",
         ]
+        for uri in audio_uris:
+            cmd += [
+                "-thread_queue_size", "512",
+                "-f", "s16le",
+                "-ar", str(self.sample_rate),
+                "-ac", str(self.audio_channels),
+                "-i", uri,
+            ]
+
+        cmd += ["-map", "0:v:0"]
+        for idx in range(n_tracks):
+            cmd += ["-map", f"{idx + 1}:a:0"]
+        if n_tracks > 1:
+            for idx, title in enumerate(self.audio_track_titles):
+                cmd += [f"-metadata:s:a:{idx}", f"title={title}"]
 
         cmd += _build_video_encoder_args(
             self.mode, self.video_codec, self.preset, self.video_bitrate_kbps, self.crf, gop
@@ -302,28 +320,32 @@ class FFmpegOutputPipeline:
                 **_no_window_kwargs(),
             )
         except Exception:
-            for fd_attr in ("_audio_r_fd", "_audio_w_fd"):
-                fd = getattr(self, fd_attr)
-                if fd is not None:
+            for idx in range(n_tracks):
+                for fd_list in (self._audio_r_fds, self._audio_w_fds):
+                    fd = fd_list[idx]
+                    if fd is not None:
+                        try:
+                            os.close(fd)
+                        except OSError:
+                            pass
+                        fd_list[idx] = None
+                srv = self._audio_tcp_servers[idx]
+                if srv is not None:
                     try:
-                        os.close(fd)
-                    except OSError:
+                        srv.close()
+                    except Exception:
                         pass
-                    setattr(self, fd_attr, None)
-            if self._audio_tcp_server is not None:
-                try:
-                    self._audio_tcp_server.close()
-                except Exception:
-                    pass
-                self._audio_tcp_server = None
+                    self._audio_tcp_servers[idx] = None
             raise
 
-        if self._audio_r_fd is not None:
-            try:
-                os.close(self._audio_r_fd)
-            except OSError:
-                pass
-            self._audio_r_fd = None
+        for idx in range(n_tracks):
+            r_fd = self._audio_r_fds[idx]
+            if r_fd is not None:
+                try:
+                    os.close(r_fd)
+                except OSError:
+                    pass
+                self._audio_r_fds[idx] = None
 
         self._running = True
         self._paused = False
@@ -339,8 +361,11 @@ class FFmpegOutputPipeline:
         self._stderr_thread.start()
         self._video_thread = threading.Thread(target=self._video_writer, daemon=True)
         self._video_thread.start()
-        self._audio_thread = threading.Thread(target=self._audio_writer, daemon=True)
-        self._audio_thread.start()
+        self._audio_threads = []
+        for idx in range(n_tracks):
+            t = threading.Thread(target=self._audio_writer_track, args=(idx,), daemon=True)
+            t.start()
+            self._audio_threads.append(t)
 
     def push_video_frame(self, frame_bgr: np.ndarray, _ts: float = 0.0) -> None:
         if not self._running or self._paused:
@@ -367,24 +392,36 @@ class FFmpegOutputPipeline:
                 except queue.Full:
                     continue
 
+    def _push_track_queue(self, idx: int, pcm_bytes: bytes) -> None:
+        q = self._audio_queues[idx]
+        if self.realtime_pace:
+            try:
+                q.put_nowait(pcm_bytes)
+            except queue.Full:
+                pass
+        else:
+            while self._running and (self._proc is None or self._proc.poll() is None):
+                try:
+                    q.put(pcm_bytes, timeout=0.25)
+                    return
+                except queue.Full:
+                    continue
+
     def push_audio_pcm(self, pcm_bytes: bytes) -> None:
         if not self._running or self._paused:
             return
         if self._proc is not None and self._proc.poll() is not None:
             return
-        if self.realtime_pace:
-            try:
-                self._audio_queue.put_nowait(pcm_bytes)
-            except queue.Full:
-                pass
-        else:
-            # Offline flush: block with backpressure so ZERO replay audio is dropped!
-            while self._running and (self._proc is None or self._proc.poll() is None):
-                try:
-                    self._audio_queue.put(pcm_bytes, timeout=0.25)
-                    return
-                except queue.Full:
-                    continue
+        self._push_track_queue(0, pcm_bytes)
+
+    def push_audio_tracks(self, full_pcm: bytes, mic_pcm: bytes, game_pcm: bytes) -> None:
+        if not self._running or self._paused:
+            return
+        if self._proc is not None and self._proc.poll() is not None:
+            return
+        tracks = (full_pcm, mic_pcm, game_pcm)
+        for idx in range(min(len(self._audio_queues), len(tracks))):
+            self._push_track_queue(idx, tracks[idx])
 
     def _video_writer(self) -> None:
         assert self._proc is not None and self._proc.stdin is not None
@@ -440,27 +477,30 @@ class FFmpegOutputPipeline:
             except Exception:
                 pass
 
-    def _audio_writer(self) -> None:
+    def _audio_writer_track(self, idx: int) -> None:
         conn: Optional[socket.socket] = None
+        srv = self._audio_tcp_servers[idx]
+        q = self._audio_queues[idx]
         try:
-            if self._audio_tcp_server is not None:
+            if srv is not None:
                 try:
-                    conn, _ = self._audio_tcp_server.accept()
-                    self._audio_tcp_conn = conn
+                    conn, _ = srv.accept()
+                    self._audio_tcp_conns[idx] = conn
                 except Exception as exc:
                     if self._running:
-                        self.last_error = f"Audio TCP handshake failed: {exc}"
+                        self.last_error = f"Audio TCP handshake failed (track {idx + 1}): {exc}"
                     return
 
             while True:
-                item = self._audio_queue.get()
+                item = q.get()
                 if item is None:
                     break
-                if self._audio_w_fd is not None:
+                w_fd = self._audio_w_fds[idx]
+                if w_fd is not None:
                     mv = memoryview(item)
                     total = 0
                     while total < len(mv):
-                        written = os.write(self._audio_w_fd, mv[total:])
+                        written = os.write(w_fd, mv[total:])
                         if written <= 0:
                             break
                         total += written
@@ -468,26 +508,28 @@ class FFmpegOutputPipeline:
                     conn.sendall(item)
         except (BrokenPipeError, OSError) as exc:
             if self._running:
-                self.last_error = f"Audio pipe closed: {exc}"
+                self.last_error = f"Audio pipe closed (track {idx + 1}): {exc}"
         finally:
-            if self._audio_w_fd is not None:
+            w_fd = self._audio_w_fds[idx]
+            if w_fd is not None:
                 try:
-                    os.close(self._audio_w_fd)
+                    os.close(w_fd)
                 except OSError:
                     pass
-                self._audio_w_fd = None
+                self._audio_w_fds[idx] = None
             if conn is not None:
                 try:
                     conn.close()
                 except Exception:
                     pass
-            self._audio_tcp_conn = None
-            if self._audio_tcp_server is not None:
+            self._audio_tcp_conns[idx] = None
+            srv = self._audio_tcp_servers[idx]
+            if srv is not None:
                 try:
-                    self._audio_tcp_server.close()
+                    srv.close()
                 except Exception:
                     pass
-                self._audio_tcp_server = None
+                self._audio_tcp_servers[idx] = None
 
     def _stderr_reader(self) -> None:
         if self._proc is None or self._proc.stderr is None:
@@ -543,13 +585,14 @@ class FFmpegOutputPipeline:
         self._paused = False
         self._stop_video_event.set()
         # Unblock Windows TCP accept() immediately if FFmpeg exited before connecting
-        if self._audio_tcp_server is not None and self._audio_tcp_conn is None:
-            try:
-                self._audio_tcp_server.close()
-            except Exception:
-                pass
+        for idx, srv in enumerate(self._audio_tcp_servers):
+            if srv is not None and self._audio_tcp_conns[idx] is None:
+                try:
+                    srv.close()
+                except Exception:
+                    pass
 
-        for q in (self._video_queue, self._audio_queue):
+        for q in [self._video_queue, *self._audio_queues]:
             try:
                 q.put(None, timeout=1.0)
             except queue.Full:
@@ -565,8 +608,9 @@ class FFmpegOutputPipeline:
 
         if self._video_thread is not None and self._video_thread.is_alive():
             self._video_thread.join(timeout=4.0)
-        if self._audio_thread is not None and self._audio_thread.is_alive():
-            self._audio_thread.join(timeout=4.0)
+        for t in self._audio_threads:
+            if t.is_alive():
+                t.join(timeout=4.0)
 
         rc = 0
         if self._proc is not None:
@@ -637,6 +681,7 @@ class OutputManager:
             self._recorder = None
             self.compositor.remove_program_callback(dead.push_video_frame)
             self.mixer.remove_pcm_callback(dead.push_audio_pcm)
+            self.mixer.remove_multitrack_callback(dead.push_audio_tracks)
             dead.stop(timeout=2.0)
 
     def _cleanup_dead_streamers(self) -> None:
@@ -680,6 +725,13 @@ class OutputManager:
                 # Auto-upgrade to verified GPU hardware H.264 if available (huge CPU win!)
                 codec = detect_best_encoder(prefer_hevc=False)
 
+            use_multitrack = bool(rec.separate_audio_tracks)
+            track_titles = (
+                ["Full Mix", "Mic & Voice FX", "Game & Desktop"]
+                if use_multitrack
+                else ["Full Mix"]
+            )
+
             pipeline = FFmpegOutputPipeline(
                 mode="record",
                 target=out_path,
@@ -694,12 +746,16 @@ class OutputManager:
                 audio_bitrate_kbps=rec.audio_bitrate_kbps,
                 container=rec.container,
                 crf=rec.crf,
+                audio_track_titles=track_titles,
             )
             pipeline.start()
             self._recorder = pipeline
             self.last_recording_path = out_path
             self.compositor.add_program_callback(pipeline.push_video_frame)
-            self.mixer.add_pcm_callback(pipeline.push_audio_pcm)
+            if use_multitrack:
+                self.mixer.add_multitrack_callback(pipeline.push_audio_tracks)
+            else:
+                self.mixer.add_pcm_callback(pipeline.push_audio_pcm)
             return out_path
 
     def stop_recording(self) -> str:
@@ -710,6 +766,7 @@ class OutputManager:
             return self.last_recording_path
         self.compositor.remove_program_callback(rec.push_video_frame)
         self.mixer.remove_pcm_callback(rec.push_audio_pcm)
+        self.mixer.remove_multitrack_callback(rec.push_audio_tracks)
         rec.stop()
         if rec.last_error:
             self.last_error = rec.last_error

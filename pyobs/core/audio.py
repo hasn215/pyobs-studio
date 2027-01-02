@@ -310,6 +310,8 @@ class AudioMixer:
         self._states: Dict[str, _AudioChannelState] = {}
         self._configs: List[AudioChannelConfig] = []
         self._pcm_callbacks: List[Callable[[bytes], None]] = []
+        self._multitrack_callbacks: List[Callable[[bytes, bytes, bytes], None]] = []
+        self.ptt_pressed: bool = False
         self._master_meter = MeterReading()
         self._running = False
         self._thread: Optional[threading.Thread] = None
@@ -440,6 +442,16 @@ class AudioMixer:
             if cb in self._pcm_callbacks:
                 self._pcm_callbacks.remove(cb)
 
+    def add_multitrack_callback(self, cb: Callable[[bytes, bytes, bytes], None]) -> None:
+        with self._lock:
+            if cb not in self._multitrack_callbacks:
+                self._multitrack_callbacks.append(cb)
+
+    def remove_multitrack_callback(self, cb: Callable[[bytes, bytes, bytes], None]) -> None:
+        with self._lock:
+            if cb in self._multitrack_callbacks:
+                self._multitrack_callbacks.remove(cb)
+
     def get_meter(self, channel_id: str) -> MeterReading:
         # Lock-free snapshot read so UI meter ticks never wait on audio DSP
         st = self._states.get(channel_id)
@@ -461,14 +473,37 @@ class AudioMixer:
         with self._lock:
             pairs = [(cfg, self._states.get(cfg.id)) for cfg in self._configs]
             callbacks = list(self._pcm_callbacks)
+            mt_callbacks = list(self._multitrack_callbacks)
+
+        need_stems = bool(mt_callbacks)
+        mic_mix = np.zeros((n, self.num_channels), dtype=np.float32) if need_stems else None
+        game_mix = np.zeros((n, self.num_channels), dtype=np.float32) if need_stems else None
 
         vc_cfg = self.voice_changer
+        eff_vc = (
+            VoiceChangerConfig(
+                enabled=bool(vc_cfg.enabled and (not vc_cfg.push_to_talk or self.ptt_pressed)),
+                preset=vc_cfg.preset,
+                pitch_semitones=vc_cfg.pitch_semitones,
+                mix=vc_cfg.mix,
+                hear_myself=vc_cfg.hear_myself,
+                push_to_talk=vc_cfg.push_to_talk,
+            )
+            if vc_cfg.push_to_talk
+            else vc_cfg
+        )
+
         for cfg, st in pairs:
             if st is None:
                 continue
-            blk = st.read_block(n, vc_cfg)
+            blk = st.read_block(n, eff_vc)
             mix += blk
-            if cfg.monitoring or (vc_cfg.hear_myself and cfg.voice_fx_enabled):
+            if need_stems:
+                if cfg.channel_type == "microphone" or cfg.voice_fx_enabled:
+                    mic_mix += blk
+                else:
+                    game_mix += blk
+            if cfg.monitoring or (eff_vc.hear_myself and cfg.voice_fx_enabled):
                 if monitor_buf is None:
                     monitor_buf = blk.copy()
                 else:
@@ -478,6 +513,8 @@ class AudioMixer:
         if self.soundboard.has_active():
             sfx = self.soundboard.read_mix(n)
             mix += sfx
+            if need_stems and game_mix is not None:
+                game_mix += sfx
             if monitor_buf is None:
                 monitor_buf = sfx.copy()
             else:
@@ -507,6 +544,15 @@ class AudioMixer:
                 cb(pcm_bytes)
             except Exception:
                 pass
+
+        if mt_callbacks and mic_mix is not None and game_mix is not None:
+            mic_b = np.clip(_soft_limit(mic_mix) * 32767.0, -32768, 32767).astype("<i2").tobytes()
+            game_b = np.clip(_soft_limit(game_mix) * 32767.0, -32768, 32767).astype("<i2").tobytes()
+            for cb in mt_callbacks:
+                try:
+                    cb(pcm_bytes, mic_b, game_b)
+                except Exception:
+                    pass
         return mix, pcm_bytes
 
     def start(self) -> None:
