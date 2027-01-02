@@ -2,7 +2,7 @@
 ; Produces release/Studio-One-Setup.exe (1-click per-user installer, no admin UAC required)
 
 #ifndef AppVersion
-  #define AppVersion "3.4.0"
+  #define AppVersion "3.5.0"
 #endif
 
 #define AppName "Studio One"
@@ -49,7 +49,7 @@ Name: "startup"; Description: "Start Studio One when Windows starts (minimized t
 Source: "..\dist\Studio-One\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
 
 [Icons]
-Name: "{autoprograms}\{#AppName}"; Filename: "{app}\{#AppExeName}"; Comment: "Game Recorder, Clips & Trimmer, 12-Voice Changer, Discord Compressor"
+Name: "{autoprograms}\{#AppName}"; Filename: "{app}\{#AppExeName}"; Comment: "Game Recorder, Clips & Trimmer, 26-Voice Changer, 30 Real Soundboard Clips, Virtual Cam"
 Name: "{autodesktop}\{#AppName}"; Filename: "{app}\{#AppExeName}"; Tasks: desktopicon
 Name: "{userstartup}\{#AppName}"; Filename: "{app}\{#AppExeName}"; Tasks: startup
 

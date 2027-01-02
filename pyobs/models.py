@@ -1,4 +1,4 @@
-"""Core configuration and scene data models for PyOBS Studio v2.0."""
+"""Core configuration and scene data models for Studio One."""
 
 from __future__ import annotations
 
@@ -423,13 +423,15 @@ class VoiceChangerConfig:
 class AudioChannelConfig:
     id: str = field(default_factory=_new_id)
     name: str = "Mic / Aux"
-    channel_type: str = "microphone"    # microphone | desktop | test_tone
+    channel_type: str = "microphone"    # microphone | desktop | app_audio | test_tone
     device_index: Optional[int] = None
     volume: float = 0.85
     muted: bool = False
     monitoring: bool = False
     frequency: float = 440.0
     voice_fx_enabled: bool = True       # applies global Voice Changer when True (typically Mic)
+    app_process_name: str = ""          # target process exe name for per-app audio (e.g. VALORANT.exe)
+    app_pid: Optional[int] = None
     dsp: AudioDSPConfig = field(default_factory=AudioDSPConfig)
 
     def to_dict(self) -> Dict[str, Any]:
@@ -450,6 +452,8 @@ class AudioChannelConfig:
             monitoring=bool(data.get("monitoring", False)),
             frequency=float(data.get("frequency", 440.0)),
             voice_fx_enabled=bool(data.get("voice_fx_enabled", ch_type == "microphone")),
+            app_process_name=str(data.get("app_process_name", "")),
+            app_pid=data.get("app_pid"),
             dsp=AudioDSPConfig.from_dict(data.get("dsp", {})),
         )
 
@@ -457,11 +461,13 @@ class AudioChannelConfig:
 @dataclass
 class SoundPadConfig:
     id: str = field(default_factory=_new_id)
-    name: str = "Airhorn"
-    builtin_sfx: str = "airhorn"        # built-in synth key or "" for custom file
+    name: str = "Air Horn"
+    builtin_sfx: str = "airhorn"        # built-in sound asset key or "" for custom file
     file_path: str = ""
-    color: str = "#e04f5f"
+    color: str = "#f97316"
     volume: float = 0.85
+    category: str = "Hype"
+    emoji: str = "🔊"
 
     def to_dict(self) -> Dict[str, Any]:
         return asdict(self)
@@ -475,6 +481,8 @@ class SoundPadConfig:
             file_path=data.get("file_path", ""),
             color=data.get("color", "#4c7ef3"),
             volume=float(data.get("volume", 0.85)),
+            category=str(data.get("category", "Custom" if data.get("file_path") else "Hype")),
+            emoji=str(data.get("emoji", "🔊")),
         )
 
 
@@ -706,16 +714,21 @@ class HotkeySettings:
         )
 
 
+_LEGACY_DEFAULT_SFX = {"airhorn", "applause", "ding", "whoosh", "rimshot", "bass_drop", "chime", "victory"}
+
+
 def default_soundboard_pads() -> List[SoundPadConfig]:
+    from pyobs.core.soundboard import BUILTIN_SOUND_CATALOG
+
     return [
-        SoundPadConfig(name="Airhorn", builtin_sfx="airhorn", color="#e04f5f"),
-        SoundPadConfig(name="Applause", builtin_sfx="applause", color="#2ea86e"),
-        SoundPadConfig(name="Ding!", builtin_sfx="ding", color="#eab308"),
-        SoundPadConfig(name="Whoosh", builtin_sfx="whoosh", color="#3b82f6"),
-        SoundPadConfig(name="Rimshot", builtin_sfx="rimshot", color="#a855f7"),
-        SoundPadConfig(name="Bass Drop", builtin_sfx="bass_drop", color="#ec4899"),
-        SoundPadConfig(name="Alert Chime", builtin_sfx="chime", color="#06b6d4"),
-        SoundPadConfig(name="Victory!", builtin_sfx="victory", color="#f97316"),
+        SoundPadConfig(
+            name=label,
+            builtin_sfx=sid,
+            color=color,
+            category=cat,
+            emoji=emoji,
+        )
+        for sid, label, emoji, cat, color in BUILTIN_SOUND_CATALOG
     ]
 
 
@@ -810,9 +823,16 @@ class StudioProject:
                 prev_id = scenes[0].id
         pads_raw = data.get("soundboard")
         pads = [SoundPadConfig.from_dict(p) for p in pads_raw] if pads_raw else default_soundboard_pads()
+        # Seamlessly upgrade untouched legacy 8-pad synthetic soundboards to the 30 real sounds
+        if (
+            pads
+            and len(pads) <= 8
+            and all((not p.file_path) and (p.builtin_sfx in _LEGACY_DEFAULT_SFX) for p in pads)
+        ):
+            pads = default_soundboard_pads()
         return cls(
-            collection_name=data.get("collection_name", "My Custom Studio"),
-            theme=str(data.get("theme", "midnight")),
+            collection_name=data.get("collection_name", "Studio One"),
+            theme=str(data.get("theme", "ember")),
             scenes=scenes,
             active_program_scene_id=prog_id,
             active_preview_scene_id=prev_id,

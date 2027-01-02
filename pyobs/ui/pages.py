@@ -710,15 +710,17 @@ class AppSettingsPage(QWidget):
 
     def _check_updates(self) -> None:
         from PyQt6.QtCore import QThread, pyqtSignal
+        from pyobs.core.updater import check_for_updates
 
         class _UpdWorker(QThread):
-            result = pyqtSignal(object)
+            result = pyqtSignal(object, str)
 
             def run(self_inner) -> None:
                 try:
-                    self_inner.result.emit(check_github_updates(current_version=__version__))
+                    info, msg = check_for_updates(current_version=__version__)
+                    self_inner.result.emit(info, msg)
                 except Exception as exc:  # pragma: no cover - network
-                    self_inner.result.emit((False, f"error: {exc}", ""))
+                    self_inner.result.emit(None, f"Update check failed: {exc}")
 
         btn = self.sender()
         if btn is not None and hasattr(btn, "setEnabled"):
@@ -726,10 +728,10 @@ class AppSettingsPage(QWidget):
         worker = _UpdWorker(self)
         self._upd_worker = worker
 
-        def _done(res) -> None:
+        def _done(info, msg: str) -> None:
             if btn is not None and hasattr(btn, "setEnabled"):
                 btn.setEnabled(True)
-            self._show_update_result(*res)
+            self._show_update_result(info, msg)
 
         worker.result.connect(_done)
         worker.finished.connect(worker.deleteLater)
@@ -744,14 +746,16 @@ class AppSettingsPage(QWidget):
             except RuntimeError:
                 pass
 
-    def _show_update_result(self, has_upd, latest, url) -> None:
-        if has_upd:
-            ans = QMessageBox.question(
-                self,
-                "Update Available",
-                f"Studio One {latest} is available (you have v{__version__}).\nOpen the GitHub Releases download page?",
-            )
-            if ans == QMessageBox.StandardButton.Yes:
-                webbrowser.open(url)
+    def _show_update_result(self, info, msg: str) -> None:
+        if info is not None:
+            from PyQt6.QtWidgets import QApplication
+            from pyobs.ui.dialogs import UpdateDialog
+
+            dlg = UpdateDialog(info, current_version=__version__, parent=self)
+            dlg.exec()
+            if dlg.should_exit_app:
+                app = QApplication.instance()
+                if app is not None:
+                    app.quit()
         else:
-            QMessageBox.information(self, "Up to Date", f"You are running Studio One v{__version__} ({latest}).")
+            QMessageBox.information(self, "Studio One Updates", msg)

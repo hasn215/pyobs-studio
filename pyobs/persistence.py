@@ -16,13 +16,13 @@ from pyobs.models import StudioProject
 def default_config_dir() -> Path:
     xdg = os.environ.get("XDG_CONFIG_HOME")
     base = Path(xdg) if xdg else Path.home() / ".config"
-    path = base / "pyobs-studio"
+    path = base / "studio-one"
     path.mkdir(parents=True, exist_ok=True)
     return path
 
 
 def default_recordings_dir() -> str:
-    rec = Path.home() / "Videos" / "PyOBS"
+    rec = Path.home() / "Videos" / "Studio One"
     try:
         rec.mkdir(parents=True, exist_ok=True)
     except OSError:
@@ -69,6 +69,16 @@ def save_project(project: StudioProject, path: Optional[str | Path] = None) -> P
 
 def load_project(path: Optional[str | Path] = None) -> StudioProject:
     target = Path(path) if path else default_project_path()
+    if path is None and not target.is_file():
+        # Seamless one-time migration from legacy ~/.config/pyobs-studio/studio_project.json
+        xdg = os.environ.get("XDG_CONFIG_HOME")
+        base = Path(xdg) if xdg else Path.home() / ".config"
+        legacy = base / "pyobs-studio" / "studio_project.json"
+        if legacy.is_file():
+            try:
+                shutil.copy2(legacy, target)
+            except Exception:
+                target = legacy
     if target.is_file():
         try:
             with open(target, "r", encoding="utf-8") as f:

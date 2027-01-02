@@ -152,7 +152,7 @@ class ReplayBuffer:
         if explicit_path:
             out_path = explicit_path
         else:
-            out_dir = rec.output_dir or os.path.join(os.path.expanduser("~"), "Videos", "PyOBS")
+            out_dir = rec.output_dir or os.path.join(os.path.expanduser("~"), "Videos", "Studio One")
             os.makedirs(out_dir, exist_ok=True)
             stamp = datetime.now().strftime("replay_%Y-%m-%d_%H-%M-%S")
             out_path = os.path.join(out_dir, f"{stamp}.mp4")

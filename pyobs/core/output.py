@@ -594,17 +594,42 @@ class FFmpegOutputPipeline:
 
 
 class OutputManager:
-    """Coordinates Local Recording, Multi-RTMP Restreaming, and optional stream auto-archiving."""
+    """Coordinates Local Recording, Multi-RTMP Restreaming, Virtual Camera, and optional stream auto-archiving."""
 
     def __init__(self, compositor: SceneCompositor, mixer: AudioMixer):
+        from pyobs.core.virtual_cam import VirtualCameraOutput
+
         self.compositor = compositor
         self.mixer = mixer
         self._lock = threading.RLock()
         self._recorder: Optional[FFmpegOutputPipeline] = None
         self._streamers: List[FFmpegOutputPipeline] = []
+        self.virtual_cam = VirtualCameraOutput()
         self._stream_archive_path: str = ""
         self.last_recording_path: str = ""
         self.last_error: str = ""
+
+    def start_virtual_cam(self, video: VideoSettings) -> Tuple[bool, str]:
+        with self._lock:
+            if self.virtual_cam.is_running:
+                return True, f"Virtual Camera LIVE ({self.virtual_cam.device_name})"
+            ok, msg = self.virtual_cam.start(
+                width=video.output_width,
+                height=video.output_height,
+                fps=min(60, max(15, int(video.fps))),
+            )
+            if ok:
+                self.compositor.add_program_callback(self.virtual_cam.push_frame)
+            return ok, msg
+
+    def stop_virtual_cam(self) -> None:
+        with self._lock:
+            self.compositor.remove_program_callback(self.virtual_cam.push_frame)
+            self.virtual_cam.stop()
+
+    @property
+    def is_virtual_cam_active(self) -> bool:
+        return self.virtual_cam.is_running
 
     def _cleanup_dead_recorder(self) -> None:
         if self._recorder is not None and not self._recorder.is_running:
@@ -640,7 +665,7 @@ class OutputManager:
             if explicit_path:
                 out_path = explicit_path
             else:
-                out_dir = rec.output_dir or os.path.join(os.path.expanduser("~"), "Videos", "PyOBS")
+                out_dir = rec.output_dir or os.path.join(os.path.expanduser("~"), "Videos", "Studio One")
                 os.makedirs(out_dir, exist_ok=True)
                 stem = _sanitize_filename(datetime.now().strftime(rec.filename_pattern or "recording_%Y-%m-%d_%H-%M-%S"))
                 ext = (rec.container or "mp4").lstrip(".")
@@ -823,5 +848,6 @@ class OutputManager:
         return None
 
     def shutdown(self) -> None:
+        self.stop_virtual_cam()
         self.stop_streaming()
         self.stop_recording()

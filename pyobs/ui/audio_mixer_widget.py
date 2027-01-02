@@ -131,26 +131,33 @@ class StereoVUMeterWidget(QWidget):
 
 
 class AudioChannelConfigDialog(QDialog):
-    """Dialog to add or edit an AudioMixer channel."""
+    """Dialog to add or edit an AudioMixer channel (Mic, Desktop, Per-App Audio, or Test Tone)."""
 
-    def __init__(self, channel: Optional[AudioChannelConfig] = None, parent: Optional[QWidget] = None):
+    def __init__(
+        self,
+        channel: Optional[AudioChannelConfig] = None,
+        parent: Optional[QWidget] = None,
+        default_type: str = "microphone",
+    ):
         super().__init__(parent)
         self.setWindowTitle("Audio Source Properties" if channel else "Add Audio Source")
-        self.setMinimumWidth(380)
+        self.setMinimumWidth(420)
         self._devices = AudioMixer.list_input_devices()
 
         layout = QVBoxLayout(self)
         form = QFormLayout()
 
-        self.name_edit = QLineEdit(channel.name if channel else "Mic / Aux 2")
+        init_type = channel.channel_type if channel else default_type
+        default_name = "Game / App Audio" if init_type == "app_audio" else "Mic / Aux 2"
+        self.name_edit = QLineEdit(channel.name if channel else default_name)
         self.type_combo = QComboBox()
-        self.type_combo.addItem("Microphone / Line Input", "microphone")
-        self.type_combo.addItem("Desktop / Loopback Audio", "desktop")
-        self.type_combo.addItem("Broadcast Test Tone (Synth)", "test_tone")
-        if channel:
-            idx = self.type_combo.findData(channel.channel_type)
-            if idx >= 0:
-                self.type_combo.setCurrentIndex(idx)
+        self.type_combo.addItem("🎙  Microphone / Line Input", "microphone")
+        self.type_combo.addItem("🔊  Desktop / All System Audio", "desktop")
+        self.type_combo.addItem("🎮  Per-App Audio Capture (Game / App Only — Exclude Discord)", "app_audio")
+        self.type_combo.addItem("🎵  Broadcast Test Tone (Synth)", "test_tone")
+        idx = self.type_combo.findData(init_type)
+        if idx >= 0:
+            self.type_combo.setCurrentIndex(idx)
 
         self.device_combo = QComboBox()
         self.device_combo.addItem("System Default", None)
@@ -161,6 +168,17 @@ class AudioChannelConfigDialog(QDialog):
             if idx >= 0:
                 self.device_combo.setCurrentIndex(idx)
 
+        app_row = QHBoxLayout()
+        self.app_combo = QComboBox()
+        self.app_combo.setEditable(True)
+        self.app_refresh_btn = QPushButton("🔄")
+        self.app_refresh_btn.setFixedWidth(34)
+        self.app_refresh_btn.setToolTip("Refresh running apps & Windows audio sessions")
+        self.app_refresh_btn.clicked.connect(self._populate_apps)
+        app_row.addWidget(self.app_combo, 1)
+        app_row.addWidget(self.app_refresh_btn)
+        self._populate_apps(initial_proc=channel.app_process_name if channel else "")
+
         self.freq_spin = QSpinBox()
         self.freq_spin.setRange(60, 2000)
         self.freq_spin.setSuffix(" Hz")
@@ -169,6 +187,7 @@ class AudioChannelConfigDialog(QDialog):
         form.addRow("Name:", self.name_edit)
         form.addRow("Type:", self.type_combo)
         form.addRow("Audio Device:", self.device_combo)
+        form.addRow("Target App:", app_row)
         form.addRow("Tone Frequency:", self.freq_spin)
         layout.addLayout(form)
 
@@ -180,9 +199,29 @@ class AudioChannelConfigDialog(QDialog):
         buttons.rejected.connect(self.reject)
         layout.addWidget(buttons)
 
+    def _populate_apps(self, initial_proc: str = "") -> None:
+        from pyobs.core.app_audio import list_audio_applications
+
+        cur_txt = initial_proc or self.app_combo.currentText().strip()
+        self.app_combo.clear()
+        apps = list_audio_applications()
+        for a in apps:
+            self.app_combo.addItem(a.display_name, (a.process_name, a.pid))
+        if cur_txt:
+            for i in range(self.app_combo.count()):
+                data = self.app_combo.itemData(i)
+                if data and data[0].lower() == cur_txt.lower():
+                    self.app_combo.setCurrentIndex(i)
+                    return
+            self.app_combo.setEditText(cur_txt)
+
     def _update_fields(self) -> None:
-        is_tone = self.type_combo.currentData() == "test_tone"
-        self.device_combo.setEnabled(not is_tone)
+        t = str(self.type_combo.currentData())
+        is_tone = t == "test_tone"
+        is_app = t == "app_audio"
+        self.device_combo.setEnabled(not is_tone and not is_app)
+        self.app_combo.setEnabled(is_app)
+        self.app_refresh_btn.setEnabled(is_app)
         self.freq_spin.setEnabled(is_tone)
 
     def apply_to(self, channel: AudioChannelConfig) -> AudioChannelConfig:
@@ -190,6 +229,18 @@ class AudioChannelConfigDialog(QDialog):
         channel.channel_type = str(self.type_combo.currentData())
         channel.device_index = self.device_combo.currentData()
         channel.frequency = float(self.freq_spin.value())
+        if channel.channel_type == "app_audio":
+            typed = self.app_combo.currentText().strip()
+            idx = self.app_combo.currentIndex()
+            data = self.app_combo.itemData(idx) if (idx >= 0 and self.app_combo.itemText(idx) == typed) else None
+            if isinstance(data, tuple) and len(data) == 2:
+                channel.app_process_name = str(data[0])
+                channel.app_pid = int(data[1]) if data[1] else None
+            else:
+                channel.app_process_name = typed
+                channel.app_pid = None
+            if channel.name in ("Game / App Audio", "Audio") and channel.app_process_name:
+                channel.name = f"🎮 {channel.app_process_name}"
         return channel
 
 
@@ -348,10 +399,15 @@ class AudioMixerWidget(QWidget):
         add_btn = QPushButton("+ Add Audio")
         add_btn.setObjectName("toolBtn")
         add_btn.clicked.connect(self._add_channel)
+        app_btn = QPushButton("+ App Audio")
+        app_btn.setObjectName("toolBtn")
+        app_btn.setToolTip("Capture a single game or app's audio (exclude Discord/browser)")
+        app_btn.clicked.connect(self._add_app_audio)
         mute_all_btn = QPushButton("Mute All")
         mute_all_btn.setObjectName("toolBtn")
         mute_all_btn.clicked.connect(self.toggle_mute_all)
         bar.addWidget(add_btn)
+        bar.addWidget(app_btn)
         bar.addWidget(mute_all_btn)
         bar.addStretch(1)
         root.addLayout(bar)
@@ -406,6 +462,15 @@ class AudioMixerWidget(QWidget):
             cfg = dlg.apply_to(AudioChannelConfig())
             if hasattr(cfg, "voice_fx_enabled"):
                 cfg.voice_fx_enabled = getattr(cfg, "channel_type", "microphone") == "microphone"
+            self.channels.append(cfg)
+            self.rebuild(self.channels)
+            self.channels_changed.emit()
+
+    def _add_app_audio(self) -> None:
+        dlg = AudioChannelConfigDialog(parent=self, default_type="app_audio")
+        if dlg.exec() == QDialog.DialogCode.Accepted:
+            cfg = dlg.apply_to(AudioChannelConfig())
+            cfg.voice_fx_enabled = False
             self.channels.append(cfg)
             self.rebuild(self.channels)
             self.channels_changed.emit()

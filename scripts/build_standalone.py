@@ -1,4 +1,4 @@
-"""Cross-platform PyInstaller builder for Studio One / PyOBS Studio (bundles FFmpeg, PortAudio, and Face Cascade)."""
+"""Cross-platform PyInstaller builder for Studio One (bundles FFmpeg, PortAudio, 30 real sounds, Chromium, and Face Cascade)."""
 
 from __future__ import annotations
 
@@ -102,8 +102,11 @@ def build() -> Path:
     icon_png = ROOT / "assets" / "studio_one.png"
     icon_ico = ROOT / "assets" / "studio_one.ico"
     icon_icns = ROOT / "assets" / "studio_one.icns"
+    sounds_dir = ROOT / "assets" / "sounds"
     if icon_png.is_file():
         cmd += ["--add-data", f"{icon_png}{sep}assets"]
+    if sounds_dir.is_dir():
+        cmd += ["--add-data", f"{sounds_dir}{sep}assets/sounds"]
     if platform.system().lower() == "windows" and icon_ico.is_file():
         cmd += ["--icon", str(icon_ico)]
     elif platform.system().lower() == "darwin" and icon_icns.is_file():
@@ -117,11 +120,20 @@ def build() -> Path:
             "--hidden-import", "PyQt6.QtWebChannel",
         ]
 
+    if importlib.util.find_spec("pyvirtualcam") is not None:
+        cmd += ["--hidden-import", "pyvirtualcam"]
+
     if platform.system().lower() == "windows" and importlib.util.find_spec("bettercam") is not None:
         cmd += [
             "--hidden-import", "bettercam",
             "--hidden-import", "comtypes",
             "--collect-submodules", "bettercam",
+        ]
+
+    if platform.system().lower() == "windows" and importlib.util.find_spec("pycaw") is not None:
+        cmd += [
+            "--hidden-import", "pycaw",
+            "--collect-submodules", "pycaw",
         ]
 
     if importlib.util.find_spec("_sounddevice_data") is not None:

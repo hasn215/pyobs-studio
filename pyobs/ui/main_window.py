@@ -239,6 +239,7 @@ class MainWindow(QMainWindow):
         self._redo_stack: List[Dict[str, Any]] = []
         self._tray: Optional[QSystemTrayIcon] = None
         self._bg_workers: List[_BgTaskWorker] = []
+        self._pending_update = None
 
         self._proc_monitor = psutil.Process(os.getpid())
         self._proc_monitor.cpu_percent(interval=None)
@@ -261,6 +262,7 @@ class MainWindow(QMainWindow):
         if auto_start_engines:
             self.compositor.start()
             self.mixer.start()
+            QTimer.singleShot(3000, self._check_for_updates_silent)
 
         self._ui_timer = QTimer(self)
         self._ui_timer.timeout.connect(self._on_ui_tick)
@@ -478,6 +480,13 @@ class MainWindow(QMainWindow):
         self.btn_vertical.clicked.connect(self._toggle_vertical_mode)
         hdr.addWidget(self.btn_vertical)
 
+        self.btn_update_pill = QPushButton("⬇  Update Available")
+        self.btn_update_pill.setObjectName("accentActionBtn")
+        self.btn_update_pill.setToolTip("Download and install the latest Studio One update directly from GitHub")
+        self.btn_update_pill.setVisible(False)
+        self.btn_update_pill.clicked.connect(self.open_update_dialog)
+        hdr.addWidget(self.btn_update_pill)
+
         self.btn_drawer = QPushButton("⊞  Scenes && Layers")
         self.btn_drawer.setCheckable(True)
         self.btn_drawer.setChecked(True)
@@ -591,6 +600,10 @@ class MainWindow(QMainWindow):
         self.btn_snapshot.setToolTip("Take PNG screenshot (Ctrl+F11)")
         self.btn_snapshot.clicked.connect(self.take_snapshot)
 
+        self.btn_virtual_cam = QPushButton("📷  Virtual Cam")
+        self.btn_virtual_cam.setToolTip("Send Studio One directly into Discord, Zoom, Meet, or Teams as a webcam")
+        self.btn_virtual_cam.clicked.connect(self.toggle_virtual_cam)
+
         self.btn_stream = QPushButton("📡  Go Live")
         self.btn_stream.setObjectName("primaryStreamBtn")
         self.btn_stream.clicked.connect(self.toggle_streaming)
@@ -604,6 +617,7 @@ class MainWindow(QMainWindow):
         ):
             act_lay.addWidget(w)
         act_lay.addStretch(1)
+        act_lay.addWidget(self.btn_virtual_cam)
         act_lay.addWidget(self.btn_stream)
         stage_col.addWidget(act_card)
 
@@ -1674,6 +1688,79 @@ class MainWindow(QMainWindow):
             self.btn_replay.setText(f"⏪  Replay ({self.project.recording.replay_buffer_seconds}s)")
             self._set_btn_object_name(self.btn_replay, "replayBtn")
             self.btn_stop_replay.setVisible(False)
+
+        if hasattr(self, "btn_virtual_cam"):
+            if self.outputs.is_virtual_cam_active:
+                self.btn_virtual_cam.setText("📷  Virtual Cam ON")
+                self._set_btn_object_name(self.btn_virtual_cam, "replayBtnActive")
+            else:
+                self.btn_virtual_cam.setText("📷  Virtual Cam")
+                self._set_btn_object_name(self.btn_virtual_cam, "toolBtn")
+
+    def toggle_virtual_cam(self) -> None:
+        if self.outputs.is_virtual_cam_active:
+            self.outputs.stop_virtual_cam()
+            self._set_status("Virtual Camera stopped")
+            self._update_output_buttons()
+            return
+        ok, msg = self.outputs.start_virtual_cam(self.project.video)
+        self._update_output_buttons()
+        if ok:
+            self._set_status(msg)
+        else:
+            self._set_status("Virtual Camera unavailable")
+            QMessageBox.information(self, "Studio One Virtual Camera", msg)
+
+    def _check_for_updates_silent(self) -> None:
+        from pyobs.core.updater import check_for_updates
+
+        def _work():
+            return check_for_updates(current_version=__version__, timeout=6.0)
+
+        def _ok(res) -> None:
+            info, _msg = res
+            if info is not None:
+                self._pending_update = info
+                self.btn_update_pill.setText(f"⬇  Update v{info.version}")
+                self.btn_update_pill.setVisible(True)
+                self._set_status(f"New update available: Studio One v{info.version} — click 'Update' in the top bar!")
+
+        self._run_bg_task(_work, _ok, lambda _e: None)
+
+    def open_update_dialog(self) -> None:
+        from pyobs.core.updater import check_for_updates
+        from pyobs.ui.dialogs import UpdateDialog
+
+        if self._pending_update is not None:
+            dlg = UpdateDialog(self._pending_update, current_version=__version__, parent=self)
+            dlg.exec()
+            if dlg.should_exit_app:
+                QApplication.instance().quit()
+            return
+
+        self._set_status("Checking GitHub for Studio One updates...")
+        self.btn_update_pill.setEnabled(False)
+
+        def _ok(res) -> None:
+            self.btn_update_pill.setEnabled(True)
+            info, msg = res
+            if info is not None:
+                self._pending_update = info
+                self.btn_update_pill.setText(f"⬇  Update v{info.version}")
+                self.btn_update_pill.setVisible(True)
+                dlg = UpdateDialog(info, current_version=__version__, parent=self)
+                dlg.exec()
+                if dlg.should_exit_app:
+                    QApplication.instance().quit()
+            else:
+                self._set_status(msg)
+                QMessageBox.information(self, "Studio One Updates", msg)
+
+        def _err(err: str) -> None:
+            self.btn_update_pill.setEnabled(True)
+            self._set_status(f"Update check failed: {err}")
+
+        self._run_bg_task(lambda: check_for_updates(current_version=__version__), _ok, _err)
 
     def _open_settings(self, initial_tab: int = 0) -> None:
         dlg = SettingsDialog(self.project, self)

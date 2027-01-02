@@ -47,6 +47,7 @@ class _AudioChannelState:
         self._lock = threading.Lock()
         self._chunks: List[np.ndarray] = []
         self._stream = None
+        self._app_capture = None
         self._capture_sr: int = sample_rate
         self._phase_l: float = 0.0
         self._phase_r: float = 0.4
@@ -66,6 +67,32 @@ class _AudioChannelState:
         if self.config.channel_type == "test_tone":
             self.device_active = True
             self.status_message = f"Tone {int(self.config.frequency)} Hz"
+            return
+
+        if self.config.channel_type == "app_audio":
+            from pyobs.core.app_audio import WindowsProcessLoopbackCapture
+
+            def _on_app_pcm(arr: np.ndarray) -> None:
+                with self._lock:
+                    self._chunks.append(arr)
+                    if len(self._chunks) > 16:
+                        self._chunks = self._chunks[-8:]
+
+            cap = WindowsProcessLoopbackCapture(
+                process_name=self.config.app_process_name,
+                pid=self.config.app_pid,
+                sample_rate=self.sample_rate,
+                channels=self.channels,
+                on_samples=_on_app_pcm,
+            )
+            if cap.start():
+                self._app_capture = cap
+                self._capture_sr = self.sample_rate
+                self.device_active = True
+                self.status_message = cap.status or f"App: {self.config.app_process_name}"
+                return
+            self.status_message = cap.status or f"App audio standby ({self.config.app_process_name or 'pick app'})"
+            self.device_active = False
             return
 
         if sd is None:
@@ -239,6 +266,12 @@ class _AudioChannelState:
         return out
 
     def close(self) -> None:
+        if self._app_capture is not None:
+            try:
+                self._app_capture.stop()
+            except Exception:
+                pass
+            self._app_capture = None
         if self._stream is not None:
             try:
                 self._stream.stop()

@@ -1,1 +1,1 @@
-"""Core video, audio, filter, transition, and output engines for PyOBS Studio."""
+"""Core video, audio, filter, transition, virtual cam, updater, and output engines for Studio One."""

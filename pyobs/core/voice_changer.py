@@ -1,9 +1,9 @@
-"""Real-time low-latency Voice Changer DSP engine with stateful biquad IIR filters and 12 built-in voices."""
+"""Real-time low-latency Voice Changer DSP engine with stateful biquad formant filters and 26 built-in voices."""
 
 from __future__ import annotations
 
 import math
-from typing import Dict, List, Tuple
+from typing import Dict, List, Optional, Tuple
 
 import numpy as np
 
@@ -13,8 +13,22 @@ from pyobs.models import VoiceChangerConfig
 # (preset_id, display_name, emoji, short_desc, default_pitch_semitones)
 VOICE_PRESETS: List[Tuple[str, str, str, str, float]] = [
     ("normal", "Normal (Bypass)", "🎙", "Clean natural voice", 0.0),
+    ("woman", "Woman / Female", "👩", "Natural Male -> Female pitch + vocal formant shift", 4.8),
+    ("man", "Man / Deep Male", "👨", "Natural Female -> Male pitch + chest warmth", -4.5),
+    ("anime_girl", "Young Girl / Anime", "🎀", "Bright high-formant youthful character voice", 6.5),
+    ("narrator", "Movie Narrator", "🎬", "Warm baritone chest resonance + broadcast polish", -2.2),
+    ("gigachad", "Gigachad Bass", "💪", "Ultra-deep booming masculine bass presence", -6.2),
     ("studio_host", "Studio Radio Host", "📻", "Warm broadcast EQ + punchy compressor", 0.0),
     ("deep_titan", "Deep Bass / Titan", "🗿", "Deep resonant movie-trailer voice", -5.0),
+    ("whisper_asmr", "Whisper / ASMR", "🤫", "Intimate close-mic breathy airy presence", 0.5),
+    ("xbox_mic", "2009 Xbox Mic", "🎮", "Classic crunchy clipped lobby headset meme mic", 0.0),
+    ("chorus_angel", "Dreamy Chorus", "✨", "Lush dual-detuned shimmering stereo vocal", 0.0),
+    ("dark_lord", "Dark Lord Helmet", "🪖", "Deep metallic helmet + ominous resonance", -4.8),
+    ("giant_ogre", "Giant / Ogre", "🧌", "Massive booming sub-octave monster voice", -8.0),
+    ("ghost", "Spooky Ghost", "👻", "Haunting ethereal long-tail cathedral whisper", 1.5),
+    ("baby", "Tiny / Baby Voice", "👶", "Cute high-pitched tiny vocal tract", 8.5),
+    ("old_man", "Wise Elder", "👴", "Trembling warm vibrato elder voice", -1.5),
+    ("underwater", "Underwater", "🌊", "Submerged bubbly low-pass modulation", -1.0),
     ("chipmunk", "Chipmunk / Helium", "🐿", "High-pitched energetic cartoon voice", 7.0),
     ("robot", "Cyber Robot", "🤖", "Metallic ring-modulated android voice", 0.0),
     ("demon", "Dark Demon", "👹", "Sub-octave layered dark cavern voice", -7.0),
@@ -27,6 +41,8 @@ VOICE_PRESETS: List[Tuple[str, str, str, str, float]] = [
 ]
 
 VOICE_PRESET_MAP: Dict[str, Tuple[str, str, str, str, float]] = {p[0]: p for p in VOICE_PRESETS}
+
+_VOICE_PREVIEW_CACHE: Optional[Tuple[int, np.ndarray]] = None
 
 
 class BiquadFilter:
@@ -106,7 +122,6 @@ class BiquadFilter:
         if b0 == 1.0 and b1 == 0.0 and b2 == 0.0 and a1 == 0.0 and a2 == 0.0:
             return x
         z1, z2 = self._z1, self._z2
-        # Pure Python list iteration avoids per-sample NumPy scalar boxing (~6-8x faster)
         xs = x.tolist()
         out = [0.0] * len(xs)
         for i, xi in enumerate(xs):
@@ -122,7 +137,7 @@ class BiquadFilter:
 class _PitchShifter:
     """Real-time dual-tap Hann-windowed delay-line pitch shifter (zero-click, pure NumPy)."""
 
-    def __init__(self, sample_rate: int = 48000, window_ms: float = 42.0):
+    def __init__(self, sample_rate: int = 48000, window_ms: float = 34.0):
         self.sr = sample_rate
         self.win = max(256, int(sample_rate * window_ms / 1000.0))
         self.buf_len = self.win * 4
@@ -140,7 +155,7 @@ class _PitchShifter:
         w_idx = (self._write_pos + np.arange(n, dtype=np.int64)) % self.buf_len
         self._buf[w_idx] = x
 
-        # Use float64 for phase/delay indices to avoid float32 modulo rounding to buf_len (IndexError)
+        # Float64 phase/delay indices prevent float32 modulo rounding to buf_len
         steps = np.arange(n, dtype=np.float64)
         p1 = (self._phase + steps * (delay_delta / self.win)) % 1.0
         p2 = (p1 + 0.5) % 1.0
@@ -168,21 +183,24 @@ class _PitchShifter:
 
 
 class VoiceChangerProcessor:
-    """Applies click-free real-time voice effects to stereo float32 PCM blocks."""
+    """Applies click-free real-time voice effects with vocal-tract formant shaping to stereo float32 PCM blocks."""
 
     def __init__(self, sample_rate: int = 48000):
         self.sr = sample_rate
-        self._shifter_main = _PitchShifter(sample_rate, window_ms=42.0)
-        self._shifter_sub = _PitchShifter(sample_rate, window_ms=52.0)
+        self._shifter_main = _PitchShifter(sample_rate, window_ms=32.0)
+        self._shifter_sub = _PitchShifter(sample_rate, window_ms=50.0)
+        self._shifter_hi = _PitchShifter(sample_rate, window_ms=26.0)
         self._ring_phase: float = 0.0
         self._alien_phase: float = 0.0
         self._alien_lfo_phase: float = 0.0
+        self._lfo_phase: float = 0.0
         self._last_preset: str = "normal"
 
-        # Stateful biquads (zero block-edge clicking!)
+        # Stateful multi-band biquads (zero block-edge clicking)
         self._flt_hp = BiquadFilter(sample_rate)
         self._flt_lp = BiquadFilter(sample_rate)
         self._flt_low = BiquadFilter(sample_rate)
+        self._flt_mid = BiquadFilter(sample_rate)
         self._flt_high = BiquadFilter(sample_rate)
 
         # Reverb / echo delay buffer (1.0 second) + stateful stereo widening tail (18 samples)
@@ -199,7 +217,6 @@ class VoiceChangerProcessor:
         min_d = max(1, min(int(ms * self.sr / 1000.0) for ms, _ in taps_ms))
         out = np.empty(n, dtype=np.float32)
 
-        # Process in chunks <= min_tap so short taps (e.g. 11ms on Robot) always read fresh audio, never stale 1s-old data
         offset = 0
         while offset < n:
             chunk = min(n - offset, min_d)
@@ -231,6 +248,7 @@ class VoiceChangerProcessor:
             self._flt_hp.reset()
             self._flt_lp.reset()
             self._flt_low.reset()
+            self._flt_mid.reset()
             self._flt_high.reset()
             self._stereo_tail.fill(0.0)
 
@@ -239,7 +257,144 @@ class VoiceChangerProcessor:
 
         out = mono
 
-        if preset == "studio_host":
+        if preset == "woman":
+            # Natural Male -> Female: clean short-window pitch shift + attenuate male chest resonance + lift F2/F3 vocal formants
+            out = self._shifter_hi.process_mono(out, total_pitch)
+            self._flt_hp.configure("highpass", 165.0, 0.707)
+            self._flt_low.configure("peaking", 230.0, 1.0, -5.0)
+            self._flt_mid.configure("peaking", 1950.0, 1.2, 4.2)
+            self._flt_high.configure("highshelf", 5200.0, 0.7, 3.8)
+            out = self._flt_high.process(self._flt_mid.process(self._flt_low.process(self._flt_hp.process(out))))
+            out = np.tanh(out * 1.15) * 0.92
+
+        elif preset == "man":
+            # Natural Female -> Male: smooth downward pitch shift + warm chest resonance + soften shrill upper formants
+            out = self._shifter_main.process_mono(out, total_pitch)
+            self._flt_hp.configure("highpass", 65.0, 0.707)
+            self._flt_low.configure("lowshelf", 190.0, 0.75, 5.2)
+            self._flt_mid.configure("peaking", 2800.0, 1.1, -3.5)
+            self._flt_lp.configure("lowpass", 7800.0, 0.707)
+            out = self._flt_lp.process(self._flt_mid.process(self._flt_low.process(self._flt_hp.process(out))))
+            out = np.tanh(out * 1.22) * 0.92
+
+        elif preset == "anime_girl":
+            out = self._shifter_hi.process_mono(out, total_pitch)
+            self._flt_hp.configure("highpass", 210.0, 0.75)
+            self._flt_low.configure("peaking", 260.0, 1.0, -6.0)
+            self._flt_mid.configure("peaking", 2400.0, 1.3, 5.0)
+            self._flt_high.configure("highshelf", 5800.0, 0.7, 4.5)
+            out = self._flt_high.process(self._flt_mid.process(self._flt_low.process(self._flt_hp.process(out))))
+            out = np.tanh(out * 1.18) * 0.9
+
+        elif preset == "narrator":
+            out = self._shifter_main.process_mono(out, total_pitch)
+            self._flt_hp.configure("highpass", 60.0, 0.707)
+            self._flt_low.configure("lowshelf", 155.0, 0.7, 5.0)
+            self._flt_mid.configure("peaking", 3600.0, 1.1, 2.8)
+            out = self._flt_mid.process(self._flt_low.process(self._flt_hp.process(out)))
+            out = np.tanh(out * 1.5) * 0.85
+
+        elif preset == "gigachad":
+            shifted = self._shifter_main.process_mono(out, total_pitch)
+            sub = self._shifter_sub.process_mono(out, max(-12.0, total_pitch - 5.0))
+            self._flt_low.configure("lowshelf", 145.0, 0.7, 6.5)
+            self._flt_mid.configure("peaking", 2200.0, 1.0, 2.2)
+            body = self._flt_mid.process(self._flt_low.process(shifted * 0.85 + sub * 0.28))
+            room = self._multi_tap_reverb(body, [(28.0, 0.24), (62.0, 0.14)], feedback=0.18)
+            out = np.tanh((body + room * 0.4) * 1.45) * 0.88
+
+        elif preset == "whisper_asmr":
+            if abs(total_pitch) >= 0.1:
+                out = self._shifter_hi.process_mono(out, total_pitch)
+            self._flt_hp.configure("highpass", 420.0, 0.75)
+            self._flt_high.configure("highshelf", 3400.0, 0.7, 7.5)
+            bright = self._flt_high.process(self._flt_hp.process(out))
+            rms = float(np.sqrt(np.mean(mono * mono)))
+            breath = np.random.normal(0.0, min(0.06, rms * 0.32), size=n).astype(np.float32)
+            breath = self._flt_mid.process(breath)
+            self._flt_mid.configure("bandpass", 3200.0, 0.8)
+            out = np.tanh((bright * 0.78 + breath) * 1.3) * 0.85
+
+        elif preset == "xbox_mic":
+            if abs(total_pitch) >= 0.1:
+                out = self._shifter_main.process_mono(out, total_pitch)
+            self._flt_hp.configure("highpass", 380.0, 0.9)
+            self._flt_lp.configure("lowpass", 2800.0, 0.9)
+            bp = self._flt_lp.process(self._flt_hp.process(out))
+            # Hard-clipped crunchy lobby mic + tiny sample-rate crunch
+            crunch = np.clip(bp * 5.2, -0.82, 0.82)
+            step = 4
+            out = np.repeat(crunch[::step], step)[:n] * 0.88
+
+        elif preset == "chorus_angel":
+            v1 = self._shifter_hi.process_mono(out, total_pitch + 0.18)
+            v2 = self._shifter_main.process_mono(out, total_pitch - 0.18)
+            mix_v = out * 0.55 + v1 * 0.35 + v2 * 0.35
+            shimmer = self._multi_tap_reverb(mix_v, [(24.0, 0.35), (58.0, 0.28), (112.0, 0.20)], feedback=0.35)
+            self._flt_high.configure("highshelf", 4500.0, 0.7, 3.0)
+            out = self._flt_high.process(mix_v * 0.8 + shimmer * 0.55)
+
+        elif preset == "dark_lord":
+            shifted = self._shifter_main.process_mono(out, total_pitch)
+            self._flt_low.configure("lowshelf", 180.0, 0.7, 5.5)
+            self._flt_mid.configure("peaking", 1100.0, 2.2, 4.5)
+            voiced = self._flt_mid.process(self._flt_low.process(shifted))
+            helmet = self._multi_tap_reverb(voiced, [(9.5, 0.48), (19.0, 0.30)], feedback=0.34)
+            out = np.tanh((voiced * 0.85 + helmet * 0.55) * 1.55) * 0.86
+
+        elif preset == "giant_ogre":
+            shifted = self._shifter_main.process_mono(out, total_pitch)
+            sub = self._shifter_sub.process_mono(out, max(-12.0, total_pitch - 4.0))
+            self._flt_lp.configure("lowpass", 2400.0, 0.75)
+            self._flt_low.configure("lowshelf", 140.0, 0.7, 7.0)
+            boom = self._flt_low.process(self._flt_lp.process(shifted * 0.78 + sub * 0.48))
+            rev = self._multi_tap_reverb(boom, [(44.0, 0.36), (95.0, 0.25)], feedback=0.30)
+            out = np.tanh((boom + rev * 0.45) * 1.45) * 0.88
+
+        elif preset == "ghost":
+            shifted = self._shifter_hi.process_mono(out, total_pitch)
+            self._flt_hp.configure("highpass", 280.0, 0.707)
+            self._flt_high.configure("highshelf", 3600.0, 0.7, 4.0)
+            airy = self._flt_high.process(self._flt_hp.process(shifted))
+            rev = self._multi_tap_reverb(
+                airy,
+                [(65.0, 0.55), (140.0, 0.48), (235.0, 0.38), (360.0, 0.28), (490.0, 0.20)],
+                feedback=0.52,
+            )
+            out = airy * 0.55 + rev * 0.85
+
+        elif preset == "baby":
+            out = self._shifter_hi.process_mono(out, total_pitch)
+            self._flt_hp.configure("highpass", 260.0, 0.75)
+            self._flt_mid.configure("peaking", 2900.0, 1.4, 5.0)
+            out = self._flt_mid.process(self._flt_hp.process(out)) * 0.95
+
+        elif preset == "old_man":
+            shifted = self._shifter_main.process_mono(out, total_pitch)
+            dlfo = 2.0 * np.pi * 6.2 / float(self.sr)
+            lfo_ph = self._lfo_phase + np.arange(n, dtype=np.float64) * dlfo
+            self._lfo_phase = float((lfo_ph[-1] + dlfo) % (2.0 * np.pi))
+            tremolo = (0.82 + 0.18 * np.sin(lfo_ph)).astype(np.float32)
+            self._flt_hp.configure("highpass", 180.0, 0.75)
+            self._flt_lp.configure("lowpass", 3600.0, 0.8)
+            self._flt_mid.configure("peaking", 1450.0, 1.6, 3.5)
+            out = self._flt_mid.process(self._flt_lp.process(self._flt_hp.process(shifted * tremolo)))
+            out = np.tanh(out * 1.35) * 0.88
+
+        elif preset == "underwater":
+            if abs(total_pitch) >= 0.1:
+                out = self._shifter_main.process_mono(out, total_pitch)
+            dlfo = 2.0 * np.pi * 5.0 / float(self.sr)
+            lfo_ph = self._lfo_phase + np.arange(n, dtype=np.float64) * dlfo
+            self._lfo_phase = float((lfo_ph[-1] + dlfo) % (2.0 * np.pi))
+            wobble = (0.76 + 0.24 * np.sin(lfo_ph)).astype(np.float32)
+            self._flt_lp.configure("lowpass", 520.0, 1.4)
+            self._flt_low.configure("lowshelf", 180.0, 0.7, 4.0)
+            muf = self._flt_low.process(self._flt_lp.process(out * wobble))
+            rev = self._multi_tap_reverb(muf, [(38.0, 0.35), (84.0, 0.22)], feedback=0.30)
+            out = (muf * 0.85 + rev * 0.45) * 1.25
+
+        elif preset == "studio_host":
             if abs(total_pitch) >= 0.1:
                 out = self._shifter_main.process_mono(out, total_pitch)
             self._flt_hp.configure("highpass", 80.0, 0.707)
@@ -255,7 +410,7 @@ class VoiceChangerProcessor:
             out = np.tanh(out * 1.35) * 0.9
 
         elif preset == "chipmunk":
-            out = self._shifter_main.process_mono(out, total_pitch)
+            out = self._shifter_hi.process_mono(out, total_pitch)
             self._flt_high.configure("highshelf", 2200.0, 0.7, 3.5)
             out = self._flt_high.process(out)
 
@@ -301,7 +456,6 @@ class VoiceChangerProcessor:
 
         elif preset == "alien":
             shifted = self._shifter_main.process_mono(out, total_pitch)
-            # Continuous phase integration avoids FM frequency drift / aliasing explosion
             dlfo = 2.0 * np.pi * 4.5 / float(self.sr)
             lfo_ph = self._alien_lfo_phase + np.arange(n, dtype=np.float64) * dlfo
             self._alien_lfo_phase = float((lfo_ph[-1] + dlfo) % (2.0 * np.pi))
@@ -343,8 +497,7 @@ class VoiceChangerProcessor:
         blended = np.clip(blended, -1.0, 1.0).astype(np.float32)
 
         if channels == 2:
-            if preset in ("cave", "alien", "demon"):
-                # Stateful 18-sample delay line for right channel (zero 47 Hz wrap-around clicks)
+            if preset in ("cave", "alien", "demon", "ghost", "chorus_angel"):
                 d = len(self._stereo_tail)
                 if n >= d:
                     right = np.concatenate([self._stereo_tail, blended[:-d]])
@@ -358,28 +511,48 @@ class VoiceChangerProcessor:
         return blended[:, None] if stereo.ndim > 1 else blended
 
 
-def synthesize_voice_preview_clip(preset: str, sample_rate: int = 48000, duration_sec: float = 1.4) -> np.ndarray:
-    """Generate a synthetic vowel-formant phrase and run it through the voice preset for auditioning."""
-    n = int(sample_rate * duration_sec)
-    t = np.linspace(0.0, duration_sec, n, dtype=np.float32)
-    f0 = 140.0 + 22.0 * np.sin(2.0 * np.pi * 1.3 * t) - 18.0 * (t / duration_sec)
-    phase = 2.0 * np.pi * np.cumsum(f0) / sample_rate
-    glottal = (
-        0.55 * np.sin(phase)
-        + 0.30 * np.sin(2 * phase)
-        + 0.18 * np.sin(3 * phase)
-        + 0.12 * np.sin(4 * phase)
-        + 0.08 * np.sin(5 * phase)
-    )
-    env = np.zeros(n, dtype=np.float32)
-    for start, dur in ((0.06, 0.24), (0.34, 0.26), (0.68, 0.22), (0.94, 0.38)):
-        i0 = int(start * sample_rate)
-        i1 = min(n, int((start + dur) * sample_rate))
-        if i1 > i0:
-            env[i0:i1] = np.hanning(i1 - i0)
-    dry_mono = (glottal * env * 0.42).astype(np.float32)
-    dry_stereo = np.stack([dry_mono, dry_mono], axis=1)
+def synthesize_voice_preview_clip(preset: str, sample_rate: int = 48000, duration_sec: float = 1.8) -> np.ndarray:
+    """Run a real bundled human speech phrase (or fallback formant phrase) through the voice preset for auditioning."""
+    global _VOICE_PREVIEW_CACHE
+    dry_stereo: Optional[np.ndarray] = None
 
+    if _VOICE_PREVIEW_CACHE is not None and _VOICE_PREVIEW_CACHE[0] == sample_rate:
+        dry_stereo = _VOICE_PREVIEW_CACHE[1]
+    else:
+        try:
+            from pyobs.core.soundboard import load_audio_file_pcm, resolve_voice_preview_asset
+
+            sample_path = resolve_voice_preview_asset()
+            if sample_path:
+                loaded = load_audio_file_pcm(sample_path, sample_rate=sample_rate)
+                if loaded is not None and len(loaded) > sample_rate // 2:
+                    dry_stereo = loaded[: int(sample_rate * 2.8)]
+                    _VOICE_PREVIEW_CACHE = (sample_rate, dry_stereo)
+        except Exception:
+            dry_stereo = None
+
+    if dry_stereo is None:
+        n = int(sample_rate * duration_sec)
+        t = np.linspace(0.0, duration_sec, n, dtype=np.float32)
+        f0 = 140.0 + 22.0 * np.sin(2.0 * np.pi * 1.3 * t) - 18.0 * (t / duration_sec)
+        phase = 2.0 * np.pi * np.cumsum(f0) / sample_rate
+        glottal = (
+            0.55 * np.sin(phase)
+            + 0.30 * np.sin(2 * phase)
+            + 0.18 * np.sin(3 * phase)
+            + 0.12 * np.sin(4 * phase)
+            + 0.08 * np.sin(5 * phase)
+        )
+        env = np.zeros(n, dtype=np.float32)
+        for start, dur in ((0.06, 0.24), (0.34, 0.26), (0.68, 0.22), (0.94, 0.38)):
+            i0 = int(start * sample_rate)
+            i1 = min(n, int((start + dur) * sample_rate))
+            if i1 > i0:
+                env[i0:i1] = np.hanning(i1 - i0)
+        dry_mono = (glottal * env * 0.42).astype(np.float32)
+        dry_stereo = np.stack([dry_mono, dry_mono], axis=1)
+
+    n = len(dry_stereo)
     proc = VoiceChangerProcessor(sample_rate)
     cfg = VoiceChangerConfig(enabled=(preset != "normal"), preset=preset, mix=1.0)
     out = np.zeros_like(dry_stereo)

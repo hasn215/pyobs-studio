@@ -1,4 +1,4 @@
-"""Live video source backends for PyOBS Studio v2.0 (razor-sharp screen capture + rich overlays)."""
+"""Live video source backends for Studio One (DXGI GPU screen capture + Chromium Browser Source + overlays)."""
 
 from __future__ import annotations
 

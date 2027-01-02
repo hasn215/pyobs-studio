@@ -1,7 +1,7 @@
 <div align="center">
   <img src="assets/studio_one.png" alt="Studio One" width="92" />
   <h1>Studio One</h1>
-  <p><strong>Calm, ultra-user-friendly Game Recorder, Lossless Clips Trimmer, 12-Voice Changer, Discord Compressor &amp; Live Broadcaster.</strong></p>
+  <p><strong>Calm, ultra-user-friendly Game Recorder, Clips Trimmer, 26-Voice Changer, 30-Sound Real Soundboard, Virtual Cam &amp; Live Broadcaster.</strong></p>
   <p>Built to feel effortless — <em>not</em> like an airplane cockpit. <strong>100% Free &amp; Open Source. Zero Python or FFmpeg setup required.</strong></p>
 
   <p>
@@ -33,7 +33,7 @@
 
 ## ⚡ Download & Install (No Python or FFmpeg Needed)
 
-Everything (Python, FFmpeg, PortAudio, and Face Tracking) is bundled inside the standalone download:
+Everything (Python, FFmpeg, PortAudio, Chromium WebEngine, 30 real sound clips, and Face Tracking) is bundled inside the standalone download — and Studio One includes a built-in **In-App Auto-Updater** so future updates install right from inside the app!
 
 | Platform | Download | How to Run |
 | :--- | :--- | :--- |
@@ -50,12 +50,13 @@ Everything (Python, FFmpeg, PortAudio, and Face Tracking) is bundled inside the 
 
 - **⚡ Windows DXGI GPU Screen Capture (Up to 240 FPS)** — Uses Windows D3D11/DXGI Desktop Duplication directly from the GPU compositor with near-zero idle CPU and seamless fallback to `mss`.
 - **🌐 Live Chromium Browser Source (Alerts, Chat & Widgets)** — Drop in StreamElements, Streamlabs, chat boxes, or built-in transparent HTML/CSS/JS widgets with true alpha transparency, Custom CSS injection, and a live **Interact** window.
+- **📷 Virtual Camera & 🎮 Per-App Audio Capture** — Send your live Studio One scene directly into **Discord, Zoom, or Teams** as a webcam, and isolate individual game/app audio via Windows WASAPI Process Loopback (so Discord stays out of your recordings).
+- **🔊 30 Real Recorded Soundboard Clips (Zero Synth Beeps)** — 30 loudness-normalized real recordings sourced from Wikimedia Commons (*Air Horn, Sad Trombone, Ba Dum Tss, Applause, Crowd Laugh, Crowd Boo, Crickets, Wrong Buzzer, Cha-Ching, Door Knock, Glass Shatter, Explosion, Wilhelm Scream, Evil Laugh, Giggle, Police Siren, Vinyl Scratch*, and more) with category filters, search, and custom MP3/WAV support.
+- **🎙️ Built-in 26-Voice Real-Time Voice Changer** — Formant-tuned **Woman / Female**, **Man / Deep Male**, **Young Girl / Anime**, **Movie Narrator**, **Gigachad Bass**, **2009 Xbox Mic**, **Whisper / ASMR**, **Dark Lord**, **Giant / Ogre**, **Spooky Ghost**, **Dreamy Chorus**, **Studio Radio Host**, **Cyber Robot**, and 13 more — auditioned with a **real human voice** sample, **Hear Myself**, **Pitch Trim**, and per-channel **Audio DSP**.
+- **🚀 In-App Auto-Updater** — Automatically checks GitHub Releases, verifies downloads via SHA-256, and launches updates right from inside Studio One.
 - **📋 1-Click Copy for Discord (`Ctrl+F7`)** — Automatically shrinks your last clip to fit Discord's file limit (`< 10 MB` Free, `25 MB` Basic, `50 / 100 MB` Nitro) and copies the file straight to your clipboard. Just hit **`Ctrl+V`** in Discord.
 - **✂️ Visual Clips Gallery & 1-Second Lossless Trimmer** — Browse every clip by game/app (`All games`, `Desktop`, or auto-detected game folders). Click any clip, drag the dual orange handles, and hit **Save clip** to trim **losslessly in ~1 second** via FFmpeg stream copy.
-- **🎙️ Built-in 12-Voice Real-Time Voice Changer** — Switch live between *Studio Radio Host*, *Deep Bass / Titan*, *Chipmunk*, *Cyber Robot*, *Dark Demon*, *Walkie-Talkie*, *Megaphone*, *Sci-Fi Alien*, *Cathedral*, *8-Bit Retro*, and *Lo-Fi Telephone* — with **Test Voice**, **Hear Myself**, **Pitch Trim**, per-channel **Audio DSP** (Noise Gate, Compressor, 3-Band EQ), and an **8-Pad Soundboard**.
-- **📺 Sharp 1080p60 / 4K Quality Modes (Zero Blurry Screen Shares)** — 1-click presets (`Studio Sharp 1080p60`, `1080p30`, `720p60`, `Lossless`, up to **4K 2160p / 240 FPS / HEVC H.265**) with crisp text sharpening and wallclock A/V sync.
-- **⏪ Instant Replay Buffer** — Always-ready rolling replay (`10s` to `5:00` in RAM or Disk) saved instantly with **`Ctrl+F10`**.
-- **📡 Multi-RTMP Streaming & Phone Remote** — Stream simultaneously to **Twitch + YouTube + Kick**, switch to **9:16 Vertical** mode, control Studio One from your phone over Wi-Fi, and keep it running quietly in your **System Tray**.
+- **📺 Sharp 1080p60 / 4K Quality Modes & ⏪ Instant Replay Buffer** — 1-click presets up to **4K 2160p / 240 FPS / HEVC H.265**, rolling replay (`10s` to `5:00`), **Multi-RTMP** (Twitch + YouTube + Kick), **9:16 Vertical**, and **Phone Wi-Fi Remote**.
 
 ---
 

@@ -1292,3 +1292,160 @@ class SettingsDialog(QDialog):
         hk.toggle_voice_changer = self.hk_voice.keySequence().toString()
 
         self.accept()
+
+
+# ---------------------------------------------------------------------------
+# In-App GitHub Release Auto-Updater Dialog
+# ---------------------------------------------------------------------------
+class UpdateDialog(QDialog):
+    """Download, verify (SHA-256), and install the latest Studio One release from inside the app."""
+
+    def __init__(self, release, current_version: str, parent: Optional[QWidget] = None):
+        super().__init__(parent)
+        self.release = release
+        self.current_version = current_version
+        self.should_exit_app: bool = False
+        self._cancel_event = None
+        self._dl_worker = None
+
+        self.setWindowTitle(f"Update Studio One — {release.title}")
+        self.setMinimumSize(500, 360)
+
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(18, 18, 18, 16)
+        lay.setSpacing(10)
+
+        hdr = QLabel(f"🚀  {release.title} is ready!")
+        hdr.setStyleSheet("font-size: 17px; font-weight: 800; color: #f8fafc;")
+        lay.addWidget(hdr)
+
+        size_mb = (release.asset_size / (1024.0 * 1024.0)) if release.asset_size else 0.0
+        size_txt = f"  •  {release.asset_name} ({size_mb:.1f} MB)" if release.asset_name else ""
+        sub = QLabel(f"Installed: v{current_version}   →   Latest: v{release.version}{size_txt}")
+        sub.setStyleSheet("color: #fb923c; font-weight: 600; font-size: 12px;")
+        lay.addWidget(sub)
+
+        notes = QPlainTextEdit()
+        notes.setReadOnly(True)
+        notes.setPlainText(release.notes or "Bug fixes, speed upgrades, and new features.")
+        notes.setMinimumHeight(140)
+        lay.addWidget(notes, 1)
+
+        from PyQt6.QtWidgets import QProgressBar
+
+        self.progress = QProgressBar()
+        self.progress.setRange(0, 100)
+        self.progress.setValue(0)
+        self.progress.setVisible(False)
+        lay.addWidget(self.progress)
+
+        self.status_lbl = QLabel("Click 'Download & Install Update' to upgrade automatically from GitHub.")
+        self.status_lbl.setWordWrap(True)
+        self.status_lbl.setStyleSheet("color: #94a3b8; font-size: 12px;")
+        lay.addWidget(self.status_lbl)
+
+        btn_row = QHBoxLayout()
+        self.btn_web = QPushButton("🌐  View on GitHub")
+        self.btn_web.clicked.connect(self._open_release_page)
+        self.btn_later = QPushButton("Later")
+        self.btn_later.clicked.connect(self._on_cancel_or_close)
+        self.btn_install = QPushButton("⬇  Download & Install Update")
+        self.btn_install.setObjectName("accentActionBtn")
+        self.btn_install.setEnabled(bool(release.download_url))
+        self.btn_install.clicked.connect(self._start_download)
+
+        btn_row.addWidget(self.btn_web)
+        btn_row.addStretch(1)
+        btn_row.addWidget(self.btn_later)
+        btn_row.addWidget(self.btn_install)
+        lay.addLayout(btn_row)
+
+    def _open_release_page(self) -> None:
+        import webbrowser
+
+        webbrowser.open(self.release.html_url)
+
+    def _on_cancel_or_close(self) -> None:
+        if self._cancel_event is not None:
+            self._cancel_event.set()
+        self.reject()
+
+    def _start_download(self) -> None:
+        import threading
+        from PyQt6.QtCore import QThread, pyqtSignal
+        from pyobs.core.updater import download_update, launch_downloaded_update
+
+        self._cancel_event = threading.Event()
+        self.btn_install.setEnabled(False)
+        self.btn_later.setText("Cancel")
+        self.progress.setVisible(True)
+        self.progress.setValue(0)
+        self.status_lbl.setText(f"Downloading {self.release.asset_name}...")
+
+        release = self.release
+        cancel_ev = self._cancel_event
+
+        class _DLWorker(QThread):
+            prog = pyqtSignal(int, int, int)  # pct, got_bytes, total_bytes
+            finished_ok = pyqtSignal(str)
+            failed = pyqtSignal(str)
+
+            def run(self_inner) -> None:
+                try:
+                    def _cb(got: int, total: int) -> None:
+                        pct = int(round((got / float(total)) * 100.0)) if total > 0 else 0
+                        self_inner.prog.emit(max(0, min(100, pct)), got, total)
+
+                    path = download_update(release, progress_cb=_cb, cancel_event=cancel_ev)
+                    self_inner.finished_ok.emit(str(path))
+                except Exception as exc:
+                    self_inner.failed.emit(str(exc))
+
+        worker = _DLWorker(self)
+        self._dl_worker = worker
+
+        def _on_prog(pct: int, got: int, total: int) -> None:
+            self.progress.setValue(pct)
+            got_mb = got / (1024.0 * 1024.0)
+            if total > 0:
+                tot_mb = total / (1024.0 * 1024.0)
+                self.status_lbl.setText(f"Downloading {self.release.asset_name}... {got_mb:.1f} / {tot_mb:.1f} MB ({pct}%)")
+            else:
+                self.status_lbl.setText(f"Downloading {self.release.asset_name}... {got_mb:.1f} MB")
+
+        def _on_ok(path_str: str) -> None:
+            from pathlib import Path
+
+            self.progress.setValue(100)
+            self.status_lbl.setText("Download verified (SHA-256). Launching installer...")
+            ok, msg, should_exit = launch_downloaded_update(Path(path_str))
+            self.status_lbl.setText(msg)
+            self.should_exit_app = should_exit
+            if ok:
+                self.accept()
+            else:
+                self.btn_install.setEnabled(True)
+                self.btn_later.setText("Close")
+
+        def _on_fail(err: str) -> None:
+            self.status_lbl.setText(f"Update failed: {err}")
+            self.btn_install.setEnabled(True)
+            self.btn_later.setText("Close")
+
+        worker.prog.connect(_on_prog)
+        worker.finished_ok.connect(_on_ok)
+        worker.failed.connect(_on_fail)
+        worker.finished.connect(worker.deleteLater)
+        worker.start()
+
+    def closeEvent(self, event) -> None:
+        if self._cancel_event is not None:
+            self._cancel_event.set()
+        if self._dl_worker is not None:
+            try:
+                if self._dl_worker.isRunning():
+                    self._dl_worker.wait(1500)
+            except RuntimeError:
+                pass
+        super().closeEvent(event)
+

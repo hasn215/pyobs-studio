@@ -54,10 +54,10 @@ from pyobs.models import AudioChannelConfig, SoundPadConfig, VoiceChangerConfig
 
 
 # ---------------------------------------------------------------------------
-# Voice Changer Panel (12 Built-in Voices)
+# Voice Changer Panel (26 Built-in Voices including Woman & Man Formant DSP)
 # ---------------------------------------------------------------------------
 class VoiceChangerPanel(QWidget):
-    """Right-deck panel for real-time Voice Changer with 12 built-in voice cards."""
+    """Right-deck panel for real-time Voice Changer with 26 built-in voice cards."""
 
     changed = pyqtSignal()
 
@@ -69,7 +69,7 @@ class VoiceChangerPanel(QWidget):
 
         root = QVBoxLayout(self)
         root.setContentsMargins(8, 8, 8, 8)
-        root.setSpacing(8)
+        root.setSpacing(6)
 
         # Header power bar
         top = QHBoxLayout()
@@ -79,7 +79,7 @@ class VoiceChangerPanel(QWidget):
         self.power_btn.clicked.connect(self._on_power_toggled)
 
         self.test_btn = QPushButton("▶ Test Voice")
-        self.test_btn.setToolTip("Hear a live synthesized preview of the selected voice")
+        self.test_btn.setToolTip("Hear a real human voice auditioned through the selected voice preset")
         self.test_btn.clicked.connect(self._on_test_voice)
 
         top.addWidget(self.power_btn, 1)
@@ -92,7 +92,13 @@ class VoiceChangerPanel(QWidget):
         self.hear_cb.toggled.connect(self._on_hear_toggled)
         root.addWidget(self.hear_cb)
 
-        # Scrollable 2-column grid of 12 ready-to-use voice cards
+        self.search_edit = QLineEdit()
+        self.search_edit.setPlaceholderText("🔍 Filter 26 voices (Woman, Man, Xbox Mic, Anime, Narrator...)")
+        self.search_edit.setClearButtonEnabled(True)
+        self.search_edit.textChanged.connect(self._filter_voices)
+        root.addWidget(self.search_edit)
+
+        # Scrollable 2-column grid of 26 ready-to-use voice cards
         scroll = QScrollArea()
         scroll.setWidgetResizable(True)
         scroll.setFrameShape(QFrame.Shape.NoFrame)
@@ -107,8 +113,9 @@ class VoiceChangerPanel(QWidget):
         for idx, (pid, label, emoji, desc, _pitch) in enumerate(VOICE_PRESETS):
             btn = QPushButton(f"{emoji}  {label}")
             btn.setObjectName("voiceCard")
-            btn.setMinimumHeight(38)
+            btn.setMinimumHeight(36)
             btn.setCheckable(True)
+            btn.setProperty("search_key", f"{pid} {label} {desc}".lower())
             btn.setToolTip(f"{desc}  (Right-click for preview & quick options)")
             btn.clicked.connect(lambda checked, p=pid: self._select_preset(p))
             btn.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
@@ -150,6 +157,12 @@ class VoiceChangerPanel(QWidget):
         root.addWidget(tune_box)
 
         self.sync_from_config(config)
+
+    def _filter_voices(self, text: str) -> None:
+        q = text.strip().lower()
+        for btn in self._buttons.values():
+            key = str(btn.property("search_key") or "")
+            btn.setVisible((not q) or (q in key))
 
     def _voice_card_menu(self, btn: QPushButton, pos, preset_id: str, label: str) -> None:
         menu = QMenu(self)
@@ -230,7 +243,7 @@ class VoiceChangerPanel(QWidget):
 
 
 # ---------------------------------------------------------------------------
-# Soundboard Panel (8 Instant Pads + Custom WAV/MP3 Loader)
+# Soundboard Panel (30 Real Recorded Pads + Custom WAV/MP3/OGG Loader)
 # ---------------------------------------------------------------------------
 class SoundboardPanel(QWidget):
     """Clickable broadcast SFX pad grid mixed directly into stream & recording."""
@@ -241,15 +254,33 @@ class SoundboardPanel(QWidget):
         super().__init__(parent)
         self.mixer = mixer
         self.pads = pads
+        self._active_category = "All"
 
         root = QVBoxLayout(self)
         root.setContentsMargins(8, 8, 8, 8)
-        root.setSpacing(8)
+        root.setSpacing(6)
 
-        hint = QLabel("Click a pad to fire live SFX  •  Right-click any pad to load custom MP3/WAV, rename, or color")
+        hint = QLabel("30 real recorded SFX & voice reactions  •  Right-click any pad to bind custom MP3/WAV, adjust volume, or rename")
         hint.setWordWrap(True)
         hint.setStyleSheet("color: #8896b3; font-size: 11px;")
         root.addWidget(hint)
+
+        filter_row = QHBoxLayout()
+        filter_row.setSpacing(6)
+        self.search_edit = QLineEdit()
+        self.search_edit.setPlaceholderText("🔍 Search 30+ sounds...")
+        self.search_edit.setClearButtonEnabled(True)
+        self.search_edit.textChanged.connect(lambda _: self._render_grid())
+
+        self.cat_combo = QComboBox()
+        from pyobs.core.soundboard import SOUNDBOARD_CATEGORIES
+
+        for cat in SOUNDBOARD_CATEGORIES:
+            self.cat_combo.addItem(cat, cat)
+        self.cat_combo.currentIndexChanged.connect(self._on_category_changed)
+        filter_row.addWidget(self.search_edit, 1)
+        filter_row.addWidget(self.cat_combo)
+        root.addLayout(filter_row)
 
         scroll = QScrollArea()
         scroll.setWidgetResizable(True)
@@ -257,23 +288,34 @@ class SoundboardPanel(QWidget):
         self._grid_host = QWidget()
         self._grid = QGridLayout(self._grid_host)
         self._grid.setContentsMargins(0, 0, 2, 0)
-        self._grid.setSpacing(8)
+        self._grid.setSpacing(6)
         scroll.setWidget(self._grid_host)
         root.addWidget(scroll, 1)
 
         bar = QHBoxLayout()
-        add_btn = QPushButton("+ Add Custom Pad")
+        add_btn = QPushButton("+ Add Custom MP3/WAV")
         add_btn.clicked.connect(self._add_pad)
-        stop_btn = QPushButton("⏹ Stop All SFX")
+        reset_btn = QPushButton("↺ 30 Real Sounds")
+        reset_btn.setToolTip("Restore all 30 real curated internet soundboard clips")
+        reset_btn.clicked.connect(self._restore_defaults)
+        stop_btn = QPushButton("⏹ Stop All")
         stop_btn.clicked.connect(self.mixer.soundboard.stop_all)
         bar.addWidget(add_btn, 1)
+        bar.addWidget(reset_btn)
         bar.addWidget(stop_btn)
         root.addLayout(bar)
 
         self.rebuild(pads)
 
+    def _on_category_changed(self) -> None:
+        self._active_category = str(self.cat_combo.currentData() or "All")
+        self._render_grid()
+
     def rebuild(self, pads: List[SoundPadConfig]) -> None:
         self.pads = pads
+        self._render_grid()
+
+    def _render_grid(self) -> None:
         for r in range(self._grid.rowCount()):
             self._grid.setRowStretch(r, 0)
         while self._grid.count() > 0:
@@ -282,20 +324,31 @@ class SoundboardPanel(QWidget):
             if w is not None:
                 w.deleteLater()
 
-        for idx, pad in enumerate(self.pads):
-            btn = QPushButton(f"🔊  {pad.name}")
-            btn.setMinimumHeight(52)
+        q = self.search_edit.text().strip().lower()
+        cat = self._active_category
+        visible = [
+            p for p in self.pads
+            if (cat == "All" or p.category == cat)
+            and (not q or q in p.name.lower() or q in p.category.lower() or q in p.builtin_sfx.lower())
+        ]
+
+        cols = 3
+        for idx, pad in enumerate(visible):
+            icon = pad.emoji or "🔊"
+            btn = QPushButton(f"{icon} {pad.name}")
+            btn.setMinimumHeight(44)
+            btn.setToolTip(f"{pad.name} [{pad.category}] • Vol {int(round(pad.volume * 100))}% (Right-click for options)")
             btn.setStyleSheet(
                 f"QPushButton {{ background-color: #161b28; border: 1px solid #2b354f; "
-                f"border-left: 5px solid {pad.color}; border-radius: 8px; padding: 8px; font-weight: 700; }}"
+                f"border-left: 4px solid {pad.color}; border-radius: 8px; padding: 6px 8px; font-weight: 700; font-size: 12px; text-align: left; }}"
                 f"QPushButton:hover {{ background-color: #212a3e; border-color: {pad.color}; }}"
                 f"QPushButton:pressed {{ background-color: {pad.color}; color: #ffffff; }}"
             )
             btn.clicked.connect(lambda _c, p=pad: self._fire(p))
             btn.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
             btn.customContextMenuRequested.connect(lambda pos, b=btn, p=pad: self._pad_menu(b, pos, p))
-            self._grid.addWidget(btn, idx // 2, idx % 2)
-        self._grid.setRowStretch((len(self.pads) + 1) // 2, 1)
+            self._grid.addWidget(btn, idx // cols, idx % cols)
+        self._grid.setRowStretch((len(visible) + cols - 1) // cols, 1)
 
     def _fire(self, pad: SoundPadConfig) -> None:
         self.mixer.trigger_soundpad(pad)
@@ -307,9 +360,18 @@ class SoundboardPanel(QWidget):
         )
         if not fn:
             return
-        name = os.path.splitext(os.path.basename(fn))[0][:18]
-        pad = SoundPadConfig(name=name, builtin_sfx="", file_path=fn, color="#38bdf8")
+        name = os.path.splitext(os.path.basename(fn))[0][:20]
+        pad = SoundPadConfig(name=name, builtin_sfx="", file_path=fn, color="#38bdf8", category="Custom", emoji="🎵")
         self.pads.append(pad)
+        self.rebuild(self.pads)
+
+    def _restore_defaults(self) -> None:
+        from pyobs.models import default_soundboard_pads
+
+        custom = [p for p in self.pads if p.file_path]
+        self.pads[:] = default_soundboard_pads() + custom
+        self.cat_combo.setCurrentIndex(0)
+        self.search_edit.clear()
         self.rebuild(self.pads)
 
     def _pad_menu(self, btn: QPushButton, pos, pad: SoundPadConfig) -> None:
@@ -317,6 +379,7 @@ class SoundboardPanel(QWidget):
         act_play = menu.addAction("▶  Play Sound")
         act_stop = menu.addAction("⏹  Stop All SFX")
         menu.addSeparator()
+        act_vol = menu.addAction(f"🔊  Set Pad Volume ({int(round(pad.volume * 100))}%)...")
         act_file = menu.addAction("🎵  Bind Custom MP3/WAV File...")
         act_rename = menu.addAction("✎  Rename Pad...")
         act_color = menu.addAction("🎨  Change Accent Color...")
@@ -328,6 +391,13 @@ class SoundboardPanel(QWidget):
             self._fire(pad)
         elif chosen == act_stop:
             self.mixer.soundboard.stop_all()
+        elif chosen == act_vol:
+            val, ok = QInputDialog.getInt(
+                self, "Pad Volume", f"Volume for {pad.name} (%):", int(round(pad.volume * 100)), 10, 150, 5
+            )
+            if ok:
+                pad.volume = val / 100.0
+                self.rebuild(self.pads)
         elif chosen == act_file:
             fn, _ = QFileDialog.getOpenFileName(
                 self, "Select Audio Clip", "", "Audio Files (*.wav *.mp3 *.ogg *.flac *.m4a)"
@@ -335,6 +405,8 @@ class SoundboardPanel(QWidget):
             if fn:
                 pad.file_path = fn
                 pad.builtin_sfx = ""
+                pad.category = "Custom"
+                pad.emoji = "🎵"
                 self.rebuild(self.pads)
         elif chosen == act_rename:
             name, ok = QInputDialog.getText(self, "Rename Pad", "Pad label:", text=pad.name)
